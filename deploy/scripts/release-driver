@@ -1,0 +1,149 @@
+#!/usr/bin/env bash
+# Required module interface: Dockerfile targets runtime and test, context
+# contains own modules/<name>/ + contracts/ + shared/ only. Test image default
+# command exits 0 on success (offline/mocked dependencies). Runtime listens on
+# 8080, implements GET /health + executable /da/health, and /da/migrate apply
+# (database-only, idempotent and backward compatible). No desktop build here.
+set -Eeuo pipefail
+shopt -s inherit_errexit
+umask 077
+action="${1:?action}" release="${2:?release}" sha="${3:?sha}"
+: "${DA_STATE:?}" "${DA_SECRETS:?}" "${DA_BUILDER:?}"
+[[ "$sha" =~ ^[0-9a-f]{40}$ && "$release" == "$DA_STATE/releases/$sha" ]]
+[[ -f "$DA_SECRETS" && "$(stat -c %u "$DA_SECRETS")" == "$(id -u)" ]]
+mode=$(stat -c %a "$DA_SECRETS")
+(( (8#$mode & 077) == 0 )) || { echo 'Secrets must not be readable by other users'; exit 1; }
+[[ "$DA_BUILDER" == da-bounded ]] || { echo 'Unexpected builder'; exit 1; }
+[[ "${DOCKER_HOST:-}" == "unix:///run/user/$(id -u)/docker.sock" ]]
+docker info --format '{{json .SecurityOptions}} {{.CgroupVersion}} {{.CgroupDriver}}' | grep -Eq 'rootless.* 2 systemd$' ||
+  { echo 'Rootless Docker with systemd cgroup v2 is required'; exit 1; }
+mkdir -p "$DA_STATE/tags" "$DA_STATE/backups"
+tags="$DA_STATE/tags/$sha.env"
+modules=(admin-security core-web files)
+dc() {
+  docker compose -p da --project-directory "$release/deploy" \
+    --env-file "$DA_SECRETS" --env-file "$tags" -f "$release/deploy/compose.yaml" "$@"
+}
+db() { dc exec -T db "$@"; }
+backup_db() {
+  local backup="$DA_STATE/backups/da-$(date -u +%Y%m%dT%H%M%SZ)-$sha.dump"
+  db pg_dump -Fc -U da -d da > "$backup.tmp"
+  test -s "$backup.tmp"
+  db pg_restore -l < "$backup.tmp" >/dev/null
+  mv "$backup.tmp" "$backup"
+  echo "Database snapshot verified: $(basename "$backup")" >&2
+  printf '%s\n' "$backup"
+}
+migrate() {
+  local database="$1" module tag
+  for module in "${modules[@]}"; do
+    tag=$(module_tag "$module")
+    docker run --rm --network da_default --cpus=1 --memory=2560m --memory-swap=2560m \
+      --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges \
+      --env-file "$DA_SECRETS" -e DA_DB_HOST=db -e DA_DB_PORT=5432 -e DA_DB_USER=da \
+      -e "DA_DB_NAME=$database" --entrypoint /da/migrate "da/$module:$tag" apply
+  done
+}
+module_tag() {
+  local module="$1" key
+  case "$module" in core-web) key=DA_CORE_TAG;; files) key=DA_FILES_TAG;; admin-security) key=DA_ADMIN_TAG;; *) return 1;; esac
+  awk -F= -v key="$key" '$1==key {print $2}' "$tags"
+}
+build() {
+  local module="$1" hash="$2" ctx paths
+  ctx=$(mktemp -d "$DA_STATE/build.XXXXXXXX")
+  paths=("modules/$module")
+  for path in contracts shared; do
+    if git -C "$release" cat-file -e "$sha:$path" 2>/dev/null; then paths+=("$path"); fi
+  done
+  # Only tracked input, no local secrets, no other team's source tree.
+  if ! git -C "$release" archive "$sha" "${paths[@]}" | tar -xf - -C "$ctx"; then rm -rf "$ctx"; return 1; fi
+  if ! docker buildx build --builder "$DA_BUILDER" --load --target test \
+      -f "$ctx/modules/$module/Dockerfile" -t "da/$module-test:$hash" "$ctx" ||
+     ! docker run --rm --network none --cpus=1 --memory=2560m --memory-swap=2560m \
+      --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges "da/$module-test:$hash" ||
+     ! docker buildx build --builder "$DA_BUILDER" --load --target runtime \
+      -f "$ctx/modules/$module/Dockerfile" -t "da/$module:$hash" "$ctx"; then
+    rm -rf "$ctx"; return 1
+  fi
+  rm -rf "$ctx"
+}
+make_tags() {
+  local module hash key
+  : > "$tags.tmp"
+  for module in "${modules[@]}"; do
+    # Paths and tree ids incorporate all contract/shared changes; independent
+    # modules reuse their existing image if both build and tests passed before.
+    hash=$(git -C "$release" ls-tree "$sha" -- "modules/$module" contracts shared | sha256sum | cut -d' ' -f1)
+    case "$module" in core-web) key=DA_CORE_TAG;; files) key=DA_FILES_TAG;; admin-security) key=DA_ADMIN_TAG;; esac
+    if ! docker image inspect "da/$module:$hash" >/dev/null 2>&1; then build "$module" "$hash"; fi
+    printf '%s=%s\n' "$key" "$hash" >> "$tags.tmp"
+  done
+  mv "$tags.tmp" "$tags"
+}
+builder() {
+  if ! docker buildx inspect "$DA_BUILDER" >/dev/null 2>&1; then
+    docker buildx create --name "$DA_BUILDER" --driver docker-container \
+      --driver-opt memory=2560m,memory-swap=2560m,cpu-quota=100000,cpu-period=100000 >/dev/null
+  fi
+  docker buildx inspect --bootstrap "$DA_BUILDER" >/dev/null
+  [[ "$(docker inspect --format '{{.HostConfig.Memory}} {{.HostConfig.MemorySwap}} {{.HostConfig.CpuQuota}} {{.HostConfig.CpuPeriod}}' buildx_buildkit_da-bounded0)" == "2684354560 2684354560 100000 100000" ]] ||
+    { echo 'Builder resource limits not verified'; exit 1; }
+}
+prepare() {
+  builder
+  make_tags
+  dc config --quiet
+  dc pull gateway
+  # Never recreate the persistent DB during app deployment.
+  dc up -d --wait --wait-timeout 120 --no-recreate db
+  local backup preview
+  backup=$(backup_db)
+  preview="da_check_${sha:0:12}_$$"
+  [[ "$preview" =~ ^da_check_[0-9a-f]{12}_[0-9]+$ ]]
+  db createdb -U da "$preview"
+  # This is a throwaway migration check inside the same DA PostgreSQL instance,
+  # not a second demo website. Nothing touches real files or other services.
+  if ! db pg_restore --exit-on-error --no-owner --no-acl -U da -d "$preview" < "$backup" ||
+     ! migrate "$preview"; then
+    db dropdb --if-exists -U da "$preview" || true
+    echo 'Migration rehearsal failed; previous release remains active'; return 1
+  fi
+  db dropdb -U da "$preview"
+}
+activate() {
+  # Fresh transactional backup immediately before schema changes. The DB is
+  # never overwritten by rollback; migrations must be additive/compatible.
+  backup_db >/dev/null
+  migrate da
+  start_apps
+}
+start_apps() {
+  dc up -d --no-build --pull never --no-deps --wait --wait-timeout 180 "${modules[@]}"
+  # Restart gateway after service IPs change; no global nginx reload.
+  dc up -d --no-build --no-deps --force-recreate gateway
+}
+health() {
+  local module id state tag
+  for module in "${modules[@]}"; do
+    id=$(dc ps -q "$module"); [[ -n "$id" ]] || return 1
+    tag=$(module_tag "$module")
+    state=$(docker inspect --format '{{.Config.Image}} {{.State.Health.Status}}' "$id")
+    [[ "$state" == "da/$module:$tag healthy" ]] || return 1
+  done
+  for _ in {1..20}; do
+    if curl --fail --silent --max-time 3 http://127.0.0.1:18080/health >/dev/null; then
+      [[ "$(curl --silent --max-time 3 -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/internal/v1/auth/check)" == 404 ]] && return 0
+    fi
+    sleep 2
+  done
+  return 1
+}
+case "$action" in
+  prepare) prepare;;
+  activate) activate;;
+  health) health;;
+  rollback) start_apps;;
+  stop) dc stop gateway "${modules[@]}";;
+  *) echo "Invalid action: $action" >&2; exit 2;;
+esac

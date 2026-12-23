@@ -1,0 +1,79 @@
+# One combined test/demo environment. Only gateway is published; no host DB port.
+x-app: &app
+  restart: unless-stopped
+  init: true
+  read_only: true
+  tmpfs: ["/tmp"]
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  healthcheck:
+    test: ["CMD", "/da/health"]
+    interval: 10s
+    timeout: 5s
+    retries: 12
+    start_period: 30s
+x-app-env: &app-env
+  DA_DB_HOST: db
+  DA_DB_PORT: "5432"
+  DA_DB_NAME: "${DA_DB_NAME:-da}"
+  DA_DB_USER: da
+  DA_DB_PASSWORD: "${DA_DB_PASSWORD:?set in private env}"
+  DA_INTERNAL_TOKEN: "${DA_INTERNAL_TOKEN:?set in private env}"
+  DA_AUTH_URL: http://admin-security:8080
+  DA_CORE_URL: http://core-web:8080
+  DA_FILES_URL: http://files:8080
+  DA_PUBLIC_URL: "${DA_PUBLIC_URL:?set in private env}"
+services:
+  db:
+    image: "${DA_POSTGRES_IMAGE:?set in private env}"
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: da
+      POSTGRES_USER: da
+      POSTGRES_PASSWORD: "${DA_DB_PASSWORD:?set in private env}"
+    volumes: [postgres-data:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U da -d da"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+    mem_limit: 768m
+  core-web:
+    <<: *app
+    image: "da/core-web:${DA_CORE_TAG:?release tag required}"
+    environment: *app-env
+    mem_limit: 512m
+  files:
+    <<: *app
+    image: "da/files:${DA_FILES_TAG:?release tag required}"
+    environment:
+      <<: *app-env
+      DA_FILES_ROOT: /data/files
+      DA_FILE_QUOTA_BYTES: "${DA_FILE_QUOTA_BYTES:-32212254720}"
+    volumes: [file-data:/data/files]
+    mem_limit: 512m
+  admin-security:
+    <<: *app
+    image: "da/admin-security:${DA_ADMIN_TAG:?release tag required}"
+    environment:
+      <<: *app-env
+      DA_AUTH_SECRET: "${DA_AUTH_SECRET:?set in private env}"
+      DA_BACKUP_ROOT: /data/backups
+    volumes:
+      - backup-data:/data/backups
+      - file-data:/data/files:ro
+    mem_limit: 512m
+  gateway:
+    image: "${DA_NGINX_IMAGE:?set in private env}"
+    restart: unless-stopped
+    ports: ["127.0.0.1:18080:8080"]
+    volumes: ["./nginx/gateway.conf:/etc/nginx/conf.d/default.conf:ro"]
+    mem_limit: 128m
+    depends_on:
+      core-web: {condition: service_healthy}
+      files: {condition: service_healthy}
+      admin-security: {condition: service_healthy}
+volumes:
+  postgres-data:
+  file-data:
+  backup-data:
