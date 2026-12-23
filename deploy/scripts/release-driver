@@ -19,7 +19,13 @@ docker info --format '{{json .SecurityOptions}} {{.CgroupVersion}} {{.CgroupDriv
   { echo 'Rootless Docker with systemd cgroup v2 is required'; exit 1; }
 mkdir -p "$DA_STATE/tags" "$DA_STATE/backups"
 tags="$DA_STATE/tags/$sha.env"
-modules=(admin-security core-web files)
+all_modules=(admin-security core-web files)
+modules=()
+inactive=()
+for module in "${all_modules[@]}"; do
+  if [[ -f "$release/modules/$module/Dockerfile" ]]; then modules+=("$module"); else inactive+=("$module"); fi
+done
+(( ${#modules[@]} > 0 )) || { echo 'No runnable modules'; exit 1; }
 dc() {
   docker compose -p da --project-directory "$release/deploy" \
     --env-file "$DA_SECRETS" --env-file "$tags" -f "$release/deploy/compose.yaml" "$@"
@@ -71,12 +77,16 @@ build() {
 make_tags() {
   local module hash key
   : > "$tags.tmp"
-  for module in "${modules[@]}"; do
+  for module in "${all_modules[@]}"; do
     # Paths and tree ids incorporate all contract/shared changes; independent
     # modules reuse their existing image if both build and tests passed before.
     hash=$(git -C "$release" ls-tree "$sha" -- "modules/$module" contracts shared | sha256sum | cut -d' ' -f1)
     case "$module" in core-web) key=DA_CORE_TAG;; files) key=DA_FILES_TAG;; admin-security) key=DA_ADMIN_TAG;; esac
-    if ! docker image inspect "da/$module:$hash" >/dev/null 2>&1; then build "$module" "$hash"; fi
+    if [[ -f "$release/modules/$module/Dockerfile" ]]; then
+      if ! docker image inspect "da/$module:$hash" >/dev/null 2>&1; then build "$module" "$hash"; fi
+    else
+      hash=not-built
+    fi
     printf '%s=%s\n' "$key" "$hash" >> "$tags.tmp"
   done
   mv "$tags.tmp" "$tags"
@@ -119,9 +129,11 @@ activate() {
   start_apps
 }
 start_apps() {
+  # On rollback to an older partial release, stop only newly introduced DA services.
+  for module in "${inactive[@]}"; do dc --profile "$module" stop "$module"; done
   dc up -d --no-build --pull never --no-deps --wait --wait-timeout 180 "${modules[@]}"
-  # Restart gateway after service IPs change; no global nginx reload.
-  dc up -d --no-build --no-deps --force-recreate gateway
+  # The gateway resolves active services dynamically; no host nginx reload.
+  dc up -d --no-build --no-deps gateway
 }
 health() {
   local module id state tag

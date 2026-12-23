@@ -35,17 +35,24 @@ release="$DA_STATE/releases/$sha"
 [[ -d "$release" ]] || git -C "$DA_REPO" worktree add --detach "$release" "$sha"
 [[ "$(git -C "$release" rev-parse HEAD)" == "$sha" ]] || exit 1
 [[ -z "$(git -C "$release" status --porcelain --untracked-files=no)" ]] || exit 1
-# No placeholder services: missing actual modules means infrastructure is ready,
-# but automatic publication must wait for the team to merge runnable code.
+# Permit partial integration: one or more ready modules can be published even
+# if the others are not implemented. Missing services are not stubbed publicly.
+ready=0
 for module in core-web files admin-security; do
-  if [[ ! -f "$release/modules/$module/Dockerfile" ]]; then
-    if [[ "$(cat "$DA_STATE/waiting" 2>/dev/null || true)" != "$sha" ]]; then
-      printf '%s\n' "$sha" > "$DA_STATE/waiting"
-      echo "Waiting for runnable modules at $sha (missing $module/Dockerfile)"
-    fi
-    exit 0
+  if [[ -f "$release/modules/$module/Dockerfile" ]]; then ready=$((ready+1)); fi
+  if [[ "$previous" =~ ^[0-9a-f]{40}$ && -f "$DA_STATE/releases/$previous/modules/$module/Dockerfile" && ! -f "$release/modules/$module/Dockerfile" ]]; then
+    echo "Refusing unexpected removal of previously deployed $module"
+    printf '%s\n' "$sha" > "$DA_STATE/failed"
+    exit 1
   fi
 done
+if (( ready == 0 )); then
+  if [[ "$(cat "$DA_STATE/waiting" 2>/dev/null || true)" != "$sha" ]]; then
+    printf '%s\n' "$sha" > "$DA_STATE/waiting"
+    echo "Waiting for first runnable module at $sha"
+  fi
+  exit 0
+fi
 failed() { printf '%s\n' "$sha" > "$DA_STATE/failed"; echo "Deployment failed: $sha"; }
 recover() {
   if [[ "$previous" =~ ^[0-9a-f]{40}$ ]]; then

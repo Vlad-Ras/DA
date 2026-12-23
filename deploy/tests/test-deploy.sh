@@ -33,7 +33,7 @@ chmod +x "$tmp/bin/"*
 export PATH="$tmp/bin:$PATH"
 "$script"
 [[ ! -e "$TEST_LOG" && "$(cat "$DA_STATE/waiting")" == "$first" ]]
-for module in core-web files admin-security; do mkdir -p "$tmp/origin/modules/$module"; printf '# fixture\n' > "$tmp/origin/modules/$module/Dockerfile"; done
+mkdir -p "$tmp/origin/modules/files"; printf '# fixture\n' > "$tmp/origin/modules/files/Dockerfile"
 good=$(commit runnable)
 "$script"
 [[ "$(cat "$DA_STATE/current")" == "$good" ]]
@@ -63,4 +63,4 @@ echo revised >> "$tmp/origin/README.md"
 fixed=$(commit fixed)
 "$script"
 [[ "$(cat "$DA_STATE/current")" == "$fixed" ]]
-echo "PASS: missing modules, successful publish, same SHA, failed prepare, rollback, interrupted activation recovery, retry on new SHA"
+echo "PASS: no modules, partial module publish, same SHA, failed prepare, rollback, interrupted activation recovery, retry on new SHA"

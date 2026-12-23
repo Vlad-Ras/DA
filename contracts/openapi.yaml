@@ -1048,7 +1048,7 @@ paths:
             ETag:
               schema:
                 type: string
-                description: Название нового этапа на момент перехода.
+                description: Сильный ETag ресурса (кавычки входят в значение).
               description: Версия ресурса для If-Match
             Upload-Offset:
               schema:
@@ -1466,7 +1466,7 @@ paths:
             Content-Range:
               schema:
                 type: string
-                description: Название нового этапа на момент перехода.
+                description: Диапазон возвращённых байтов.
             ETag:
               description: Сильный ETag ресурса (кавычки входят в значение).
               schema:
@@ -2458,7 +2458,7 @@ paths:
             ETag:
               schema:
                 type: string
-                description: Название нового этапа на момент перехода.
+                description: Сильный ETag ресурса (кавычки входят в значение).
               description: Версия ресурса для If-Match
         '400':
           $ref: '#/components/responses/Error400'
@@ -2867,10 +2867,10 @@ components:
       properties:
         code:
           type: string
-          description: Название нового этапа на момент перехода.
+          description: Стабильный машинный код ошибки.
         message:
           type: string
-          description: Название нового этапа на момент перехода.
+          description: Безопасное понятное сообщение.
         requestId:
           type: string
           format: uuid
@@ -3020,17 +3020,17 @@ components:
           format: uuid
         number:
           type: string
-          description: Название нового этапа на момент перехода.
+          description: Уникальный номер заказа.
         title:
           type: string
-          description: Название нового этапа на момент перехода.
+          description: Название заказа.
         deadline:
           type: string
           format: date-time
           nullable: true
         externalStatus:
           type: string
-          description: Название нового этапа на момент перехода.
+          description: Статус, видимый внешнему пользователю.
       required:
       - id
       - number
@@ -3564,14 +3564,14 @@ components:
           format: date-time
         objectType:
           type: string
-          description: Название нового этапа на момент перехода.
+          description: Тип объекта аудита.
         objectId:
           type: string
           format: uuid
           nullable: true
         action:
           type: string
-          description: Название нового этапа на момент перехода.
+          description: Действие над объектом.
         result:
           type: string
           enum:
@@ -3600,7 +3600,7 @@ components:
       properties:
         login:
           type: string
-          description: Название нового этапа на момент перехода.
+          description: Имя учётной записи.
         password:
           type: string
           format: password
@@ -3616,7 +3616,7 @@ components:
       properties:
         accessToken:
           type: string
-          description: Название нового этапа на момент перехода.
+          description: Токен доступа Bearer.
         expiresAt:
           type: string
           format: date-time
@@ -4201,7 +4201,7 @@ components:
       required: false
       schema:
         type: string
-        description: Название нового этапа на момент перехода.
+        description: Поисковый запрос.
     AssigneeId:
       name: assigneeId
       in: query
@@ -4362,7 +4362,7 @@ components:
       required: false
       schema:
         type: string
-        description: Название нового этапа на момент перехода.
+        description: Фильтр по действию.
     From:
       name: from
       in: query
