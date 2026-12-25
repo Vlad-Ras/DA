@@ -1026,6 +1026,7 @@ export function DiscussionPanel({
                 value={audience}
                 onChange={(e) => {
                   setAudience(e.target.value as Visibility);
+                  setStage("");
                   setAttachments([]);
                 }}
               >
@@ -1054,12 +1055,14 @@ export function DiscussionPanel({
                     ))}
                 </SelectField>
               )}
-              <StageChoice
-                api={api}
-                order={order}
-                value={stage}
-                onChange={setStage}
-              />
+              {audience !== "partner" && (
+                <StageChoice
+                  api={api}
+                  order={order}
+                  value={stage}
+                  onChange={setStage}
+                />
+              )}
             </>
           )}
           <TextAreaField

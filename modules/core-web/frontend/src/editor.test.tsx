@@ -82,9 +82,9 @@ describe("Персональное расположение карточки", (
         "overview",
         "participants",
         "production",
-        "related",
         "materials",
         "discussions",
+        "related",
       ],
       collapsed: ["participants"],
     });

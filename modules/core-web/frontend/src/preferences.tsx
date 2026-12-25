@@ -14,10 +14,10 @@ export const blocks = [
   "overview",
   "participants",
   "production",
-  "history",
-  "related",
   "materials",
   "discussions",
+  "history",
+  "related",
 ] as const;
 export type Block = (typeof blocks)[number];
 export type Preferences = {
