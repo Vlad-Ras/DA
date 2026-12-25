@@ -310,6 +310,29 @@ async def find(
     return row
 
 
+async def project_replay(
+    conn: AsyncConnection, actor: Actor, previous: OrderSnapshot, timezone: ZoneInfo
+) -> OrderResult:
+    # Preserve the original outcome and revision, but never replay fields whose
+    # access was changed or removed after the write. Serialize with field edits.
+    await find(conn, actor, previous.id, lock=True)
+    visible_ids = {
+        row.id
+        for row in (
+            await conn.execute(
+                select(order_fields.c.id, order_fields.c.definition).where(
+                    order_fields.c.order_id == previous.id
+                )
+            )
+        )
+        if field_visible(actor, FieldDefinition.model_validate(row.definition))
+    }
+    safe = previous.model_copy(
+        update={"definitions": [d for d in previous.definitions if d.id in visible_ids]}
+    )
+    return project(actor, safe, timezone)
+
+
 async def remember(
     conn: AsyncConnection,
     actor: Actor,
@@ -733,8 +756,7 @@ class OrderService:
                 conn, actor, "POST /api/v1/orders", key, payload, OrderSnapshot
             )
             if mutation.prior is not None:
-                await find(conn, actor, mutation.prior.id)
-                return project(actor, mutation.prior, self.timezone)
+                return await project_replay(conn, actor, mutation.prior, self.timezone)
             parties = await resolve_parties(actor, claimed_parties, verified_parties, verifier)
             now = self.clock()
             result = await self._create(conn, actor, draft, definitions, checked, parties, now)
@@ -1013,7 +1035,7 @@ class OrderService:
                 return (
                     membership_projection(mutation.prior)
                     if membership_only
-                    else project(actor, mutation.prior, self.timezone)
+                    else await project_replay(conn, actor, mutation.prior, self.timezone)
                 )
             previous = (await load_snapshots(conn, [row]))[0]
             etag_check(if_match, previous.tag)
@@ -1145,8 +1167,7 @@ class OrderService:
             )
             row = await find(conn, actor, source_id, lock=True)
             if mutation.prior is not None:
-                await find(conn, actor, mutation.prior.id)
-                return project(actor, mutation.prior, self.timezone)
+                return await project_replay(conn, actor, mutation.prior, self.timezone)
             source = (await load_snapshots(conn, [row]))[0]
             if "participants" in selection.fields and verifier is not None:
                 parties = await resolve_parties(
@@ -1201,7 +1222,11 @@ class OrderService:
             )
             row = await find(conn, actor, order_id, include_deleted=remove, lock=True)
             if mutation.prior is not None:
-                return None if remove else project(actor, mutation.prior, self.timezone)
+                return (
+                    None
+                    if remove
+                    else await project_replay(conn, actor, mutation.prior, self.timezone)
+                )
             previous = (await load_snapshots(conn, [row]))[0]
             if previous.deleted_at is not None:
                 raise not_found()

@@ -105,6 +105,7 @@ def test_m2_migration_compiles_postgresql_ddl() -> None:
     from da_core.material_models import document_links
     from da_core.order_models import metadata
     from da_core.partner_models import partner_tasks
+    from da_core.production_models import order_stages
     from da_core.workspace_models import notification_inbox
 
     migration = importlib.import_module("da_core.migrations.versions.0002_m2")
@@ -138,6 +139,7 @@ def test_m2_migration_compiles_postgresql_ddl() -> None:
     assert "immutable_notification_target_insert" in ddl
     assert notification_inbox in metadata.sorted_tables
     assert partner_tasks in metadata.sorted_tables
+    assert order_stages in metadata.sorted_tables
     assert inquiries in metadata.sorted_tables
     assert "num_nonnulls(object_id,order_id,inquiry_id)=1" in ddl
     assert "document_task_version_identity" in ddl
@@ -170,3 +172,55 @@ def test_patch_does_not_replace_or_expose_hidden_characteristics() -> None:
         with pytest.raises(ApiFailure) as error:
             merge_visible_definitions(actor, [first, hidden, last], incoming, values, ids)
         assert error.value.status == 422 and hidden.name not in error.value.message
+
+
+def test_replayed_order_projection_checks_current_visibility(monkeypatch) -> None:
+    import asyncio
+    from datetime import UTC, datetime
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from uuid import uuid4
+    from zoneinfo import ZoneInfo
+
+    from da_core import order_service
+    from da_core.orders_domain import Actor, FieldDefinition
+
+    actor = Actor(uuid4(), "employee", frozenset({"orders.read", "orders.internal.read"}))
+    old = FieldDefinition(name="Скрыто позже", kind="text")
+    removed = FieldDefinition(name="Удалено позже", kind="text")
+    retained = FieldDefinition(name="Доступно", kind="text")
+    now = datetime.now(UTC)
+    snapshot = order_service.OrderSnapshot(
+        id=uuid4(),
+        number="DA-1",
+        title="Тест",
+        description="",
+        source="",
+        state="draft",
+        created_by=actor.id,
+        deadline_at=None,
+        deadline_date=None,
+        archived_at=None,
+        deleted_at=None,
+        revision=1,
+        created_at=now,
+        updated_at=now,
+        parties=[],
+        definitions=[old, removed, retained],
+        values={old.id: "old-secret", removed.id: "removed-secret", retained.id: "visible"},
+    )
+    hidden = old.model_copy(update={"visible_to": {"client"}})
+    conn = AsyncMock()
+    conn.execute.return_value = [
+        SimpleNamespace(id=hidden.id, definition=hidden.model_dump(mode="json")),
+        SimpleNamespace(id=retained.id, definition=retained.model_dump(mode="json")),
+    ]
+    find = AsyncMock()
+    monkeypatch.setattr(order_service, "find", find)
+    result = asyncio.run(
+        order_service.project_replay(conn, actor, snapshot, ZoneInfo("Europe/Moscow"))
+    )
+    find.assert_awaited_once_with(conn, actor, snapshot.id, lock=True)
+    assert result.etag == snapshot.tag
+    assert [v["value"] for v in result.data["characteristics"]] == ["visible"]
+    assert "secret" not in repr(result.data)

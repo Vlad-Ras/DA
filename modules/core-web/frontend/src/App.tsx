@@ -264,11 +264,13 @@ function WorkspaceBody({
     typeof window === "undefined" ? "" : window.location.hash.slice(1);
   const [route, setRoute] = useState(initial);
   const [menu, setMenu] = useState(false);
-  const [temporaryCollapsed, setTemporaryCollapsed] = useState(false);
+  const [temporaryCollapsed, setTemporaryCollapsed] = useState<boolean | null>(
+    null,
+  );
   const preference = usePreferences();
   const collapsed = preference.editable
     ? preference.value.sidebarCollapsed
-    : temporaryCollapsed;
+    : (temporaryCollapsed ?? preference.value.sidebarCollapsed);
   const setCollapsed = (value: boolean) => {
     if (preference.editable)
       preference.save({ ...preference.value, sidebarCollapsed: value });
@@ -643,7 +645,11 @@ export function App() {
     );
   return (
     <Workspace
-      key={identity.user.id + identity.permissions.slice().sort().join(",")}
+      key={JSON.stringify([
+        identity.user.id,
+        identity.user.kind,
+        identity.permissions.slice().sort(),
+      ])}
       api={api}
       identity={identity}
       onLogout={logout}

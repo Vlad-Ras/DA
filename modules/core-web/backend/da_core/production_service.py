@@ -25,6 +25,7 @@ from da_core.order_service import (
     find,
     load_snapshots,
     project,
+    project_replay,
     remember,
     write_fields,
 )
@@ -210,7 +211,7 @@ class ProductionService:
             )
             row = await find(conn, actor, order_id, lock=True)
             if reservation.prior is not None:
-                return project(actor, reservation.prior, self.orders.timezone)
+                return await project_replay(conn, actor, reservation.prior, self.orders.timezone)
             previous = (await load_snapshots(conn, [row]))[0]
             etag_check(if_match, previous.tag)
             if previous.state != "draft" or previous.archived_at or previous.blocked_at:
@@ -563,7 +564,7 @@ class ProductionService:
             )
             row = await find(conn, actor, order_id, lock=True)
             if reservation.prior is not None:
-                return project(actor, reservation.prior, self.orders.timezone)
+                return await project_replay(conn, actor, reservation.prior, self.orders.timezone)
             previous = (await load_snapshots(conn, [row]))[0]
             etag_check(if_match, previous.tag)
             if previous.archived_at:
@@ -674,8 +675,7 @@ class ProductionService:
             )
             row = await find(conn, actor, order_id, lock=True)
             if reservation.prior is not None:
-                await find(conn, actor, reservation.prior.id)
-                return project(actor, reservation.prior, self.orders.timezone)
+                return await project_replay(conn, actor, reservation.prior, self.orders.timezone)
             previous = (await load_snapshots(conn, [row]))[0]
             etag_check(if_match, previous.tag)
             if previous.state != "delivered" or previous.archived_at or previous.blocked_at:
