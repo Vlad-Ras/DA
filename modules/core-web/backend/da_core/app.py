@@ -1,31 +1,64 @@
-"""Точка запуска модуля A. Бизнес-операции добавляются в следующих этапах."""
+"""Module A HTTP entry point."""
 
-from collections.abc import Awaitable, Callable
+import logging
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from pathlib import Path
-from uuid import uuid4
+from typing import Annotated
+from uuid import UUID, uuid4
 
-from fastapi import FastAPI, Request
+import httpx
+from fastapi import FastAPI, Header, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
+from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 from starlette.exceptions import HTTPException
 
+from da_core.auth import AuthClient
+from da_core.db import database_ready, runtime_engine
+from da_core.errors import ApiFailure, error, unavailable
+from da_core.workflows import WorkflowInput, create_workflow, get_workflow
 
-def create_app(web_root: Path | None = None) -> FastAPI:
+log = logging.getLogger(__name__)
+
+
+def create_app(
+    web_root: Path | None = None,
+    *,
+    auth_transport: httpx.AsyncBaseTransport | None = None,
+) -> FastAPI:
     root = web_root if web_root is not None else Path("/da/web")
-    app = FastAPI(title="DA Core", docs_url=None, redoc_url=None, openapi_url=None)
+    engine = runtime_engine()
+    auth = AuthClient(auth_transport)
 
-    def error(request: Request, status: int, code: str, message: str) -> JSONResponse:
-        return JSONResponse(
-            status_code=status,
-            content={"code": code, "message": message, "requestId": request.state.request_id},
-        )
+    @asynccontextmanager
+    async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        try:
+            yield
+        finally:
+            if engine is not None:
+                await engine.dispose()
+
+    app = FastAPI(
+        title="DA Core",
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+        lifespan=lifespan,
+    )
 
     @app.middleware("http")
     async def request_context(
         request: Request, call_next: Callable[[Request], Awaitable[Response]]
     ) -> Response:
         request.state.request_id = str(uuid4())
-        response = await call_next(request)
+        try:
+            response = await call_next(request)
+        except Exception:
+            # Never include exception text (SQL parameters, tokens or user payload).
+            log.error("Unhandled request error; requestId=%s", request.state.request_id)
+            response = error(request, 500, "INTERNAL_ERROR", "Внутренняя ошибка")
         response.headers["X-Request-ID"] = request.state.request_id
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["X-Robots-Tag"] = "noindex, nofollow, noarchive"
@@ -36,6 +69,25 @@ def create_app(web_root: Path | None = None) -> FastAPI:
             "frame-ancestors 'none'; form-action 'self'"
         )
         return response
+
+    @app.exception_handler(ApiFailure)
+    async def api_error(request: Request, exc: ApiFailure) -> JSONResponse:
+        return error(request, exc.status, exc.code, exc.message)
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_error(request: Request, _: RequestValidationError) -> JSONResponse:
+        return error(request, 422, "VALIDATION_ERROR", "Некорректные данные запроса")
+
+    @app.exception_handler(SQLAlchemyError)
+    async def db_error(request: Request, exc: SQLAlchemyError) -> JSONResponse:
+        log.error("Database operation failed; requestId=%s", request.state.request_id)
+        if isinstance(exc, DBAPIError) and getattr(exc.orig, "sqlstate", "") in ("23503", "23505"):
+            return error(request, 409, "CONFLICT", "Конфликт данных")
+        return error(request, 503, "DB_UNAVAILABLE", "База данных недоступна")
+
+    @app.exception_handler(OSError)
+    async def connection_error(request: Request, _: OSError) -> JSONResponse:
+        return error(request, 503, "DB_UNAVAILABLE", "База данных недоступна")
 
     @app.exception_handler(HTTPException)
     async def http_error(request: Request, exc: HTTPException) -> JSONResponse:
@@ -53,13 +105,47 @@ def create_app(web_root: Path | None = None) -> FastAPI:
     async def health(request: Request) -> Response | dict[str, str]:
         if not (root / "index.html").is_file() or not (root / "assets").is_dir():
             return error(request, 503, "WEB_UNAVAILABLE", "Веб-приложение недоступно")
+        if not await database_ready(engine):
+            return error(request, 503, "DB_UNAVAILABLE", "База данных недоступна")
         return {"status": "ok"}
 
-    @app.get("/", include_in_schema=False, response_model=None)
+    @app.get("/", include_in_schema=False)
     async def index(request: Request) -> Response:
         if not (root / "index.html").is_file():
             return error(request, 503, "WEB_UNAVAILABLE", "Веб-приложение недоступно")
         return FileResponse(root / "index.html", media_type="text/html")
+
+    @app.post("/api/v1/workflows", status_code=201)
+    async def create(
+        request: Request,
+        payload: WorkflowInput,
+        key: Annotated[str, Header(alias="Idempotency-Key", min_length=16, max_length=128)],
+    ) -> JSONResponse:
+        if len(request.headers.getlist("idempotency-key")) != 1 or not key.strip():
+            raise ApiFailure(422, "VALIDATION_ERROR", "Некорректный ключ операции")
+        actor = await auth.workflow_access(request, "workflows.write")
+        if engine is None:
+            raise unavailable()
+        result, tag = await create_workflow(
+            engine,
+            actor,
+            key,
+            payload,
+            UUID(request.state.request_id),
+        )
+        return JSONResponse(
+            status_code=201,
+            content=result.model_dump(mode="json"),
+            headers={"Location": f"/api/v1/workflows/{result.id}", "ETag": tag},
+        )
+
+    @app.get("/api/v1/workflows/{id}")
+    async def read(request: Request, id: UUID) -> JSONResponse:
+        await auth.workflow_access(request, "workflows.read")
+        if engine is None:
+            raise unavailable()
+        result, tag = await get_workflow(engine, id)
+        return JSONResponse(content=result.model_dump(mode="json"), headers={"ETag": tag})
 
     if (root / "assets").is_dir():
         app.mount("/assets", StaticFiles(directory=root / "assets"), name="web-assets")

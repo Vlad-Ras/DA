@@ -1,4 +1,4 @@
 #!/bin/sh
 set -eu
 [ "${1:-}" = apply ] && [ "$#" -eq 1 ] || exit 2
-# M0 не имеет схемы базы данных. Никаких изменений базы данных.
+exec /da/.venv/bin/python -m da_core.migrate
