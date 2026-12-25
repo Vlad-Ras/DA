@@ -30,6 +30,7 @@ from da_core.materials_domain import (
     require_active,
 )
 from da_core.models import idempotency, outbox
+from da_core.notification_events import enqueue
 from da_core.order_models import orders, participants
 from da_core.order_service import find
 from da_core.orders_domain import Actor
@@ -257,6 +258,19 @@ async def record(
             correlation_id=correlation,
         )
     )
+    if action in ("document.approval", "document.confirm", "document.retire"):
+        for audience in current.intent.visibility.audiences:
+            await enqueue(
+                conn,
+                order_id=current.intent.order_id,
+                object_id=current.intent.id,
+                actor_id=actor.id,
+                kind=action,
+                audience=audience,
+                partner_id=current.intent.visibility.partner_id if audience == "partner" else None,
+                occurred_at=now,
+                correlation_id=correlation,
+            )
     await conn.execute(
         update(orders)
         .where(orders.c.id == current.intent.order_id)

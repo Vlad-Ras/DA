@@ -226,6 +226,7 @@ notification_outbox = Table(
     Column("attempts", BigInteger, nullable=False, server_default="0"),
     Column("next_attempt_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
     Column("delivered_at", DateTime(timezone=True), nullable=True),
+    Column("target_snapshot", Boolean, nullable=False, server_default=text("false")),
     CheckConstraint("audience IN ('internal','client','partner')", name="notification_audience"),
     CheckConstraint(
         "(audience='partner') = (partner_id IS NOT NULL)", name="notification_partner_scope"

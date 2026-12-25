@@ -1800,7 +1800,7 @@ def test_m5_discussion_visibility_history_and_draft_protection(local_db) -> None
                         .select_from(notification_outbox)
                         .where(notification_outbox.c.order_id == order_id)
                     )
-                    == 6
+                    == 9
                 )
             draft_order = await orders.create(
                 employee, "m5-protected-draft-01", OrderDraft(title="M5 protected draft"), uuid4()
@@ -2165,3 +2165,127 @@ def test_m5_http_pin_receipt_scope_and_comments(local_db, monkeypatch, tmp_path)
         # A never hosts B pin creation.
         pin = f"/internal/v1/files/{file_id}/versions/{version_id}/pins/{link_id}"
         assert client.put(pin, headers=headers).status_code in (404, 405)
+
+
+def test_m6_personal_preferences_recipient_dedup_and_current_scope(local_db) -> None:
+    from datetime import UTC, datetime
+    from uuid import UUID
+    from zoneinfo import ZoneInfo
+
+    from da_core.db import runtime_engine
+    from da_core.discussions import CommentDraft, DiscussionService
+    from da_core.errors import ApiFailure
+    from da_core.materials_domain import DiscussionScope
+    from da_core.order_service import OrderService
+    from da_core.orders_domain import Actor, OrderDraft, VerifiedParty
+    from da_core.workspace_domain import WorkspacePreferences
+    from da_core.workspace_service import NotificationService, PreferencesService
+
+    common = frozenset(
+        {
+            "orders.read",
+            "comments.read",
+            "comments.write",
+            "notifications.read",
+            "notifications.write",
+            "workspace.preferences.read",
+            "workspace.preferences.write",
+        }
+    )
+    owner = Actor(
+        uuid4(),
+        "employee",
+        common
+        | {
+            "orders.internal.read",
+            "orders.write",
+            "orders.participants.manage",
+        },
+    )
+    recipient = Actor(uuid4(), "employee", common | {"orders.internal.read"})
+    customer = Actor(uuid4(), "client", common)
+    stranger = Actor(uuid4(), "employee", recipient.permissions)
+
+    async def scenario() -> None:
+        engine = runtime_engine()
+        assert engine is not None
+        try:
+
+            def clock():
+                return datetime.now(UTC)
+
+            prefs = PreferencesService(engine, clock)
+            notices = NotificationService(engine, clock)
+            comments = DiscussionService(engine, clock)
+            orders = OrderService(engine, ZoneInfo("Europe/Moscow"))
+            defaults = await prefs.get(owner)
+            assert defaults.revision == 0
+            custom = WorkspacePreferences(order=("history",), collapsed=("overview",))
+            saved = await prefs.put(owner, custom, defaults.tag)
+            assert saved.revision == 1
+            assert (await prefs.get(owner)).data == custom
+            assert (await prefs.get(recipient)).revision == 0
+            with pytest.raises(ApiFailure) as error:
+                await prefs.put(owner, WorkspacePreferences(), defaults.tag)
+            assert error.value.status == 412
+            with pytest.raises(ApiFailure) as error:
+                await prefs.put(owner, WorkspacePreferences(), None)
+            assert error.value.status == 428
+
+            created = await orders.create(
+                owner,
+                "m6-notifications-order",
+                OrderDraft(title="M6 fixture"),
+                uuid4(),
+                verified_parties=[
+                    VerifiedParty(recipient.id, "employee"),
+                    VerifiedParty(customer.id, "client"),
+                ],
+            )
+            order_id = UUID(created.data["id"])
+            msg = CommentDraft(scope=DiscussionScope(audience="client"), text="customer-notice")
+            await comments.create(owner, order_id, msg, "m6-comment-event-001", uuid4())
+            await comments.create(owner, order_id, msg, "m6-comment-event-001", uuid4())
+            await comments.create(
+                owner,
+                order_id,
+                CommentDraft(
+                    scope=DiscussionScope(audience="internal"),
+                    text="staff-only",
+                ),
+                "m6-comment-event-002",
+                uuid4(),
+            )
+            # Other integration tests may share the disposable DB. Delivery is safely bounded.
+            for _ in range(10):
+                if not await notices.deliver():
+                    break
+            assert await notices.deliver() == 0
+            visible = await notices.list_notifications(customer, 1, 100)
+            assert visible["totalItems"] == 1
+            assert visible["data"][0]["kind"] == "comment.create"
+            assert "staff-only" not in repr(visible)
+            assert (await notices.list_notifications(recipient, 1, 100))["totalItems"] == 2
+            assert (await notices.list_notifications(stranger, 1, 100))["totalItems"] == 0
+            unknown = UUID(visible["data"][0]["id"])
+            with pytest.raises(ApiFailure) as error:
+                await notices.mark_read(stranger, unknown, read=True)
+            assert error.value.status == 404
+            await notices.mark_read(customer, unknown, read=True)
+            await notices.mark_read(customer, unknown, read=True)
+            assert (await notices.list_notifications(customer, 1, 100, unread=True))[
+                "totalItems"
+            ] == 0
+            await notices.mark_read(customer, unknown, read=False)
+            assert (await notices.list_notifications(customer, 1, 100, unread=True))[
+                "totalItems"
+            ] == 1
+            revoked = Actor(customer.id, customer.kind, common - {"comments.read"})
+            assert (await notices.list_notifications(revoked, 1, 100))["totalItems"] == 0
+            with pytest.raises(ApiFailure) as error:
+                await notices.mark_read(revoked, unknown, read=True)
+            assert error.value.status == 404
+        finally:
+            await engine.dispose()
+
+    asyncio.run(scenario())

@@ -16,7 +16,6 @@ from da_core.material_models import (
     comment_attachments,
     comment_history,
     document_links,
-    notification_outbox,
     order_comments,
 )
 from da_core.materials_domain import (
@@ -28,6 +27,7 @@ from da_core.materials_domain import (
     can_see_document,
 )
 from da_core.models import idempotency, outbox
+from da_core.notification_events import enqueue
 from da_core.order_models import participants
 from da_core.order_service import find
 from da_core.orders_domain import Actor, invalid
@@ -291,19 +291,30 @@ async def remember_comment(
             correlation_id=correlation_id,
         )
     )
-    await conn.execute(
-        insert(notification_outbox).values(
-            event_id=uuid4(),
+    await enqueue(
+        conn,
+        order_id=result.order_id,
+        object_id=result.id,
+        actor_id=actor.id,
+        kind=action,
+        audience=result.audience,
+        partner_id=result.partner_id,
+        occurred_at=result.updated_at,
+        correlation_id=correlation_id,
+    )
+    if result.audience != "internal":
+        # Internal staff with order access must also hear of external messages.
+        await enqueue(
+            conn,
             order_id=result.order_id,
             object_id=result.id,
             actor_id=actor.id,
             kind=action,
-            audience=result.audience,
-            partner_id=result.partner_id,
+            audience="internal",
+            partner_id=None,
             occurred_at=result.updated_at,
             correlation_id=correlation_id,
         )
-    )
     await conn.execute(
         insert(idempotency).values(
             actor_id=actor.id,
