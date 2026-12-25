@@ -95,6 +95,8 @@ class DocumentSnapshot(BaseModel):
                     "replacesId": str(self.replaces_id) if self.replaces_id else None,
                 }
             )
+        if actor.kind == "partner":
+            data["ownResult"] = self.created_by == actor.id and i.category == "partner"
         return data
 
 
@@ -844,7 +846,12 @@ class DocumentService:
                 [
                     document_links.c.partner_id == actor.id,
                     document_links.c.partner_task_id == partner_task_id,
-                    document_links.c.state == "active",
+                    (document_links.c.state == "active")
+                    | (
+                        (document_links.c.state == "pending")
+                        & (document_links.c.created_by == actor.id)
+                        & (document_links.c.category == "partner")
+                    ),
                 ]
             )
             if stage_id is not None:

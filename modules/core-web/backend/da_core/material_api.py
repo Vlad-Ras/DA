@@ -45,6 +45,7 @@ class DocumentInput(Input):
     required: StrictBool = False
     audiences: Annotated[list[Audience], Field(min_length=1, max_length=3)]
     partnerId: UUID | None = None
+    partnerTaskId: UUID | None = None
     approvalMode: ApprovalMode = "none"
 
     def domain(self) -> DocumentDraft:
@@ -55,16 +56,20 @@ class DocumentInput(Input):
             category=self.category,
             group=self.group,
             required=self.required,
-            visibility=visibility(self.audiences, self.partnerId),
+            visibility=visibility(self.audiences, self.partnerId, self.partnerTaskId),
             approval_mode=self.approvalMode,
         )
 
 
-def visibility(audiences: list[Audience], partner: UUID | None) -> DocumentVisibility:
+def visibility(
+    audiences: list[Audience], partner: UUID | None, task: UUID | None = None
+) -> DocumentVisibility:
     if len(set(audiences)) != len(audiences):
         raise invalid("Область доступа указана дважды")
     try:
-        return DocumentVisibility(audiences=frozenset(audiences), partner_id=partner)
+        return DocumentVisibility(
+            audiences=frozenset(audiences), partner_id=partner, partner_task_id=task
+        )
     except ValidationError:
         raise invalid("Некорректная область доступа") from None
 
@@ -75,16 +80,19 @@ class DocumentPatchInput(Input):
     required: StrictBool | None = None
     audiences: Annotated[list[Audience], Field(min_length=1, max_length=3)] | None = None
     partnerId: UUID | None = None
+    partnerTaskId: UUID | None = None
 
     def changes(self) -> dict[str, Any]:
-        result = self.model_dump(exclude_unset=True, exclude={"audiences", "partnerId"})
+        result = self.model_dump(
+            exclude_unset=True, exclude={"audiences", "partnerId", "partnerTaskId"}
+        )
         if any(result.get(k) is None for k in ("category", "required") if k in result):
             raise invalid("Недопустимое пустое значение")
         if "audiences" in self.model_fields_set:
             if self.audiences is None:
                 raise invalid("Область видимости обязательна")
-            result["visibility"] = visibility(self.audiences, self.partnerId)
-        elif "partnerId" in self.model_fields_set:
+            result["visibility"] = visibility(self.audiences, self.partnerId, self.partnerTaskId)
+        elif {"partnerId", "partnerTaskId"}.intersection(self.model_fields_set):
             raise invalid("При изменении партнёра укажите области видимости")
         return result
 
@@ -104,6 +112,7 @@ class CommentInput(Input):
     visibility: Literal["internal", "external"]
     audience: Audience | None = None
     partnerId: UUID | None = None
+    partnerTaskId: UUID | None = None
     stageId: UUID | None = None
     attachmentLinkIds: Annotated[list[UUID], Field(max_length=100)] = Field(default_factory=list)
 
@@ -124,7 +133,12 @@ class CommentInput(Input):
             raise invalid("Область и видимость не совпадают")
         try:
             return CommentDraft(
-                scope=DiscussionScope(audience=audience, partner_id=partner, stage_id=self.stageId),
+                scope=DiscussionScope(
+                    audience=audience,
+                    partner_id=partner,
+                    partner_task_id=self.partnerTaskId,
+                    stage_id=self.stageId,
+                ),
                 text=self.text,
                 attachment_ids=self.attachmentLinkIds,
             )
@@ -140,6 +154,7 @@ class CommentPatchInput(Input):
 class BusinessAccessInput(Input):
     kind: Kind
     internalRead: StrictBool
+    partnerTaskRead: StrictBool = False
 
 
 def bearer(request: Request) -> str:
@@ -193,10 +208,13 @@ def build_material_router(
         page: Page = 1,
         page_size: PageSize = 20,
         stage_id: Annotated[UUID | None, Query(alias="stageId")] = None,
+        partner_task_id: Annotated[UUID | None, Query(alias="partnerTaskId")] = None,
     ) -> JSONResponse:
         actor = await auth.actor(request, "orders.documents.read", "order")
         return JSONResponse(
-            await documents(request).list_links(actor, id, page, page_size, stage_id)
+            await documents(request).list_links(
+                actor, id, page, page_size, stage_id, partner_task_id
+            )
         )
 
     @router.post("/api/v1/orders/{id}/documents")
@@ -317,9 +335,12 @@ def build_material_router(
         page: Page = 1,
         page_size: PageSize = 20,
         stage_id: Annotated[UUID | None, Query(alias="stageId")] = None,
+        partner_task_id: Annotated[UUID | None, Query(alias="partnerTaskId")] = None,
     ) -> JSONResponse:
         actor = await auth.actor(request, "comments.read", "order")
-        return JSONResponse(await discussion().list_comments(actor, id, page, page_size, stage_id))
+        return JSONResponse(
+            await discussion().list_comments(actor, id, page, page_size, stage_id, partner_task_id)
+        )
 
     @router.post("/api/v1/orders/{id}/comments")
     async def create_comment(
@@ -396,6 +417,8 @@ def build_material_router(
         # B attests verified D identity and rights using its dedicated secret.
         # A checks current business membership independently; no D→A→D recursion.
         permissions = {"orders.internal.read"} if payload.internalRead else set()
+        if payload.partnerTaskRead:
+            permissions.add("orders.partner_tasks.read")
         actor = Actor(userId, payload.kind, frozenset(permissions))
         return JSONResponse(
             {"allowed": await documents(request).version_access(actor, id, fileId, versionId)}

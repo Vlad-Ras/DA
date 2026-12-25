@@ -2720,3 +2720,166 @@ def test_m6_inquiry_before_order_ownership_clarification_and_link(local_db) -> N
             await engine.dispose()
 
     asyncio.run(scenario())
+
+
+def test_m6_http_roles_preferences_inquiry_and_partner_scope(local_db, tmp_path) -> None:
+    import yaml
+    from test_contract import CONTRACT, validate_response
+
+    contract = yaml.safe_load(CONTRACT.read_text())
+    ids = {name: str(uuid4()) for name in ("staff", "client", "other", "partner")}
+    staff_permissions = [
+        "orders.read",
+        "orders.internal.read",
+        "orders.write",
+        "orders.participants.manage",
+        "orders.partner_tasks.read",
+        "orders.partner_tasks.manage",
+        "inquiries.read",
+        "inquiries.triage",
+        "workspace.preferences.read",
+        "workspace.preferences.write",
+        "notifications.read",
+        "notifications.write",
+    ]
+    roles = {
+        "staff": ("employee", staff_permissions),
+        "client": (
+            "client",
+            [
+                "orders.read",
+                "inquiries.read",
+                "inquiries.write",
+                "workspace.preferences.read",
+                "workspace.preferences.write",
+                "notifications.read",
+                "notifications.write",
+            ],
+        ),
+        "other": ("client", ["orders.read", "inquiries.read", "inquiries.write"]),
+        "partner": (
+            "partner",
+            ["orders.read", "orders.partner_tasks.read", "orders.partner_tasks.execute"],
+        ),
+    }
+
+    def d_response(request):
+        token = request.headers.get("Authorization", "").removeprefix("Bearer ")
+        if request.url.path.startswith("/internal/v1/users/"):
+            uid = request.url.path.split("/")[4]
+            name = next(k for k, v in ids.items() if v == uid)
+            return httpx.Response(200, json={"id": uid, "kind": roles[name][0], "enabled": True})
+        kind, perms = roles[token]
+        if request.url.path == "/api/v1/auth/me":
+            return httpx.Response(
+                200,
+                json={
+                    "user": {
+                        "id": ids[token],
+                        "enabled": True,
+                        "kind": kind,
+                        "login": token,
+                        "displayName": token,
+                        "roleIds": [],
+                    },
+                    "permissions": perms,
+                },
+            )
+        assert request.url.path == "/internal/v1/auth/check"
+        return httpx.Response(
+            200,
+            json={"allowed": json.loads(request.content)["action"] in perms, "userId": ids[token]},
+        )
+
+    def headers(name, key=False, tag=None):
+        value = {"Authorization": "Bearer " + name}
+        if key:
+            value["Idempotency-Key"] = str(uuid4())
+        if tag:
+            value["If-Match"] = tag
+        return value
+
+    with TestClient(
+        create_app(
+            tmp_path, auth_transport=httpx.MockTransport(d_response), run_outbox_worker=False
+        )
+    ) as client:
+        for route in (
+            "/api/v1/inquiries",
+            "/api/v1/partner-tasks",
+            "/api/v1/me/preferences",
+            "/api/v1/me/notifications",
+        ):
+            assert client.get(route).status_code == 401
+        pref = client.get("/api/v1/me/preferences", headers=headers("client"))
+        assert pref.status_code == 200, pref.text
+        validate_response(contract, "/api/v1/me/preferences", "get", 200, pref.json())
+        updated = client.put(
+            "/api/v1/me/preferences",
+            json={"order": ["history"], "collapsed": [], "sidebarCollapsed": True},
+            headers=headers("client", tag=pref.headers["etag"]),
+        )
+        assert updated.status_code == 200, updated.text
+        assert updated.json()["data"]["sidebarCollapsed"] is True
+        assert (
+            client.get("/api/v1/me/preferences", headers=headers("staff")).json()["revision"] == 0
+        )
+        created = client.post(
+            "/api/v1/inquiries",
+            json={"title": "Fixture", "text": "Нужна печать"},
+            headers=headers("client", True),
+        )
+        assert created.status_code == 201, created.text
+        validate_response(contract, "/api/v1/inquiries", "post", 201, created.json())
+        inquiry = created.json()["id"]
+        assert (
+            client.get(f"/api/v1/inquiries/{inquiry}", headers=headers("other")).status_code == 404
+        )
+        assert (
+            client.post(
+                f"/api/v1/inquiries/{inquiry}/actions",
+                json={"action": "accept"},
+                headers=headers("other", True, created.headers["etag"]),
+            ).status_code
+            == 403
+        )
+        accepted = client.post(
+            f"/api/v1/inquiries/{inquiry}/actions",
+            json={"action": "accept"},
+            headers=headers("staff", True, created.headers["etag"]),
+        )
+        assert accepted.status_code == 200, accepted.text
+        order = client.post(
+            "/api/v1/orders",
+            json={"title": "Partner fixture", "partnerIds": [ids["partner"]]},
+            headers=headers("staff", True),
+        )
+        assert order.status_code == 201, order.text
+        oid = order.json()["id"]
+        assert client.get(f"/api/v1/orders/{oid}", headers=headers("partner")).status_code == 404
+        path = f"/api/v1/orders/{oid}/partner-tasks"
+        task = client.post(
+            path,
+            json={"title": "External task", "partnerId": ids["partner"], "requiresMaterial": False},
+            headers=headers("staff", True),
+        )
+        assert task.status_code == 201, task.text
+        validate_response(contract, "/api/v1/orders/{id}/partner-tasks", "post", 201, task.json())
+        tid = task.json()["id"]
+        own = client.get("/api/v1/partner-tasks", headers=headers("partner"))
+        assert own.status_code == 200, own.text
+        assert own.json()["totalItems"] == 1 and own.json()["data"][0]["id"] == tid
+        assert "partnerId" not in own.json()["data"][0]
+        assert client.get(f"/api/v1/orders/{oid}", headers=headers("partner")).status_code == 404
+        accepted_task = client.post(
+            path + f"/{tid}/actions",
+            json={"action": "accept"},
+            headers=headers("partner", True, task.headers["etag"]),
+        )
+        assert accepted_task.status_code == 200, accepted_task.text
+        submit = client.post(
+            path + f"/{tid}/actions",
+            json={"action": "submit", "resultText": "Готово"},
+            headers=headers("partner", True, accepted_task.headers["etag"]),
+        )
+        assert submit.status_code == 200, submit.text
