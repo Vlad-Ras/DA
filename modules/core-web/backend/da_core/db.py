@@ -82,11 +82,19 @@ async def database_ready(engine: AsyncEngine | None) -> bool:
             )
             await conn.execute(text("SELECT id, snapshot FROM da_core.workflow_history LIMIT 1"))
             await conn.execute(
+                text("SELECT id, definition FROM da_core.workflow_field_definitions LIMIT 1")
+            )
+            await conn.execute(
                 text(
                     "SELECT actor_id, key_hash, response, etag "
                     "FROM da_core.idempotency_keys LIMIT 1"
                 )
             )
+            await conn.execute(text("SELECT id, number, revision FROM da_core.orders LIMIT 1"))
+            await conn.execute(text("SELECT policy FROM da_core.order_number_policy LIMIT 1"))
+            await conn.execute(text("SELECT id, definition FROM da_core.order_fields LIMIT 1"))
+            await conn.execute(text("SELECT user_id, kind FROM da_core.order_participants LIMIT 1"))
+            await conn.execute(text("SELECT id, occurred_at FROM da_core.order_history LIMIT 1"))
         return True
     except (SQLAlchemyError, OSError, TimeoutError):
         return False

@@ -1,0 +1,121 @@
+from datetime import UTC, date, datetime
+from uuid import uuid4
+
+import pytest
+from pydantic import ValidationError
+
+from da_core.errors import ApiFailure
+from da_core.orders_domain import (
+    Actor,
+    FieldDefinition,
+    NumberPolicy,
+    OrderDraft,
+    OrderPatch,
+    validate_values,
+    visible_field_values,
+)
+
+
+def test_number_formats_and_period_reset() -> None:
+    policy = NumberPolicy(prefix="DA", separator="/", width=4, year=True, month=True, reset="month")
+    assert policy.period(date(2026, 12, 31)) == "month:2026-12"
+    assert policy.period(date(2027, 1, 1)) == "month:2027-01"
+    assert policy.format(date(2026, 12, 31), 12) == "DA/2026/12/0012"
+    assert policy.format(date(2026, 12, 31), 12345) == "DA/2026/12/12345"
+    with pytest.raises(ValidationError):
+        NumberPolicy(year=False, month=True, reset="month")
+
+
+def test_order_patch_cannot_change_number_state_or_workflow() -> None:
+    for key in ("number", "state", "workflowId"):
+        with pytest.raises(ValidationError):
+            OrderPatch.model_validate({key: "x"})
+    with pytest.raises(ValidationError):
+        OrderPatch(title=None)
+    with pytest.raises(ValidationError):
+        OrderDraft(title="  ")
+
+
+def test_calendar_and_instant_have_distinct_types() -> None:
+    draft = OrderDraft(title="Test", deadline_date=date(2026, 12, 25))
+    assert draft.deadline_at is None
+    with pytest.raises(ValidationError):
+        OrderDraft(title="Test", deadline_at=datetime.now(UTC), deadline_date=date.today())
+    with pytest.raises(ValidationError):
+        OrderDraft(title="Test", deadline_at=datetime(2026, 12, 25))
+    assert "deadline_date" in OrderPatch(deadline_date=None).model_fields_set
+
+
+def test_typed_fields_are_strict_unknown_rejected_and_required_on_confirmation() -> None:
+    number = FieldDefinition(name="Тираж", kind="integer", required=True)
+    opt = FieldDefinition(name="Материал", kind="select", choices=["бумага", "картон"])
+    for value in (True, "123", 1.5, 2**63):
+        with pytest.raises(ApiFailure):
+            validate_values([number, opt], {number.id: value}, require_required=False)
+    assert validate_values([number, opt], {}, require_required=False) == {}
+    with pytest.raises(ApiFailure):
+        validate_values([number, opt], {}, require_required=True)
+    with pytest.raises(ApiFailure):
+        validate_values([number, opt], {uuid4(): 1}, require_required=False)
+    with pytest.raises(ApiFailure):
+        validate_values([number, opt], {number.id: 12, opt.id: "ткань"}, require_required=True)
+    assert validate_values(
+        [number, opt], {number.id: 12, opt.id: "бумага"}, require_required=True
+    ) == {number.id: 12, opt.id: "бумага"}
+
+
+def test_field_visibility_is_filtered_before_output() -> None:
+    private = FieldDefinition(name="Внутренняя цена", kind="decimal")
+    client = FieldDefinition(name="Тираж", kind="integer", visible_to={"internal", "client"})
+    partner = FieldDefinition(name="Работа", kind="text", visible_to={"internal", "partner"})
+    values = {private.id: "123.45", client.id: 100, partner.id: "Печать"}
+    external = Actor(uuid4(), "client", frozenset({"orders.read", "orders.internal.read"}))
+    assert [
+        row["definition"]["id"]
+        for row in visible_field_values(external, [private, client, partner], values)
+    ] == [str(client.id)]
+    external = Actor(uuid4(), "partner", frozenset({"orders.read", "orders.internal.read"}))
+    assert [
+        row["definition"]["id"]
+        for row in visible_field_values(external, [private, client, partner], values)
+    ] == [str(partner.id)]
+    employee = Actor(uuid4(), "employee", frozenset({"orders.read", "orders.internal.read"}))
+    assert len(visible_field_values(employee, [private, client, partner], values)) == 3
+    minimal = Actor(uuid4(), "employee", frozenset({"orders.read"}))
+    assert visible_field_values(minimal, [private, client, partner], values) == []
+
+
+def test_external_kind_cannot_be_promoted_by_permissions() -> None:
+    actor = Actor(uuid4(), "partner", frozenset({"orders.write"}))
+    with pytest.raises(ApiFailure) as exc:
+        actor.require("orders.write", internal=True)
+    assert exc.value.status == 403
+
+
+def test_m2_migration_compiles_postgresql_ddl() -> None:
+    import importlib
+    from io import StringIO
+
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+    from sqlalchemy.dialects import postgresql
+    from sqlalchemy.schema import CreateTable
+
+    from da_core.order_models import metadata
+
+    migration = importlib.import_module("da_core.migrations.versions.0002_m2")
+    output = StringIO()
+    context = MigrationContext.configure(
+        dialect_name="postgresql",
+        opts={"as_sql": True, "output_buffer": output},
+    )
+    with Operations.context(context):
+        migration.upgrade()
+    ddl = output.getvalue()
+    assert "CREATE TABLE da_core.orders" in ddl
+    assert "ALTER TABLE da_core.idempotency_keys" in ddl
+    assert "immutable_order_number_registry" in ddl
+    assert "order_number_identity_fk" in ddl
+    assert "jsonb_build_object" in ddl
+    for table in metadata.sorted_tables:
+        str(CreateTable(table).compile(dialect=postgresql.dialect()))

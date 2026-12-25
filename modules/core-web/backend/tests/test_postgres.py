@@ -389,3 +389,397 @@ def test_concurrent_retries_only_persist_one_workflow(
         )
         == 1
     )
+
+
+def test_m2_atomic_numbers_and_retry(local_db: dict[str, str]) -> None:
+    from datetime import UTC, datetime
+    from uuid import UUID
+    from zoneinfo import ZoneInfo
+
+    from da_core.db import runtime_engine
+    from da_core.errors import ApiFailure
+    from da_core.order_service import OrderService
+    from da_core.orders_domain import Actor, OrderDraft
+
+    actor = Actor(
+        uuid4(),
+        "employee",
+        frozenset(
+            {
+                "orders.read",
+                "orders.write",
+                "orders.internal.read",
+            }
+        ),
+    )
+
+    async def scenario() -> None:
+        engine = runtime_engine()
+        assert engine is not None
+        try:
+            service = OrderService(
+                engine, ZoneInfo("Europe/Moscow"), lambda: datetime(2030, 3, 10, tzinfo=UTC)
+            )
+            draft = OrderDraft(title="Конкурентный заказ")
+            results = await asyncio.gather(
+                *[
+                    service.create(actor, f"m2-concurrent-{i:04d}", draft, uuid4())
+                    for i in range(10)
+                ]
+            )
+            assert len({order.data["number"] for order in results}) == 10
+            assert len({order.data["id"] for order in results}) == 10
+            repeated = await service.create(actor, "m2-concurrent-0000", draft, uuid4())
+            assert repeated == results[0]
+            with pytest.raises(ApiFailure) as conflicting:
+                await service.create(
+                    actor, "m2-concurrent-0000", OrderDraft(title="Другое"), uuid4()
+                )
+            assert conflicting.value.status == 422
+            with pytest.raises(ApiFailure) as revoked:
+                await service.create(
+                    Actor(actor.id, "employee", frozenset()), "m2-concurrent-0000", draft, uuid4()
+                )
+            assert revoked.value.status == 403
+            saved = await query(
+                local_db,
+                "SELECT count(*) FROM da_core.order_history WHERE order_id=$1",
+                UUID(repeated.data["id"]),
+            )
+            assert saved[0][0] == 1
+        finally:
+            await engine.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_m2_fields_optimistic_edit_visibility_copy_archive_delete(local_db: dict[str, str]) -> None:
+    from datetime import date
+    from uuid import UUID
+    from zoneinfo import ZoneInfo
+
+    from da_core.db import runtime_engine
+    from da_core.errors import ApiFailure
+    from da_core.order_service import OrderService
+    from da_core.orders_domain import (
+        Actor,
+        CopySelection,
+        FieldDefinition,
+        OrderDraft,
+        OrderPatch,
+        OrderSearch,
+        VerifiedParty,
+    )
+
+    employee = Actor(
+        uuid4(),
+        "employee",
+        frozenset(
+            {
+                "orders.read",
+                "orders.write",
+                "orders.internal.read",
+                "orders.archive",
+                "orders.delete",
+                "orders.participants.manage",
+            }
+        ),
+    )
+    customer = Actor(uuid4(), "client", frozenset({"orders.read", "orders.internal.read"}))
+    other = Actor(uuid4(), "administrator", employee.permissions)
+    field = FieldDefinition(
+        name="Тираж", kind="integer", required=True, visible_to={"internal", "client"}
+    )
+    internal = FieldDefinition(name="Служебное поле", kind="text")
+
+    async def scenario() -> None:
+        engine = runtime_engine()
+        assert engine is not None
+        try:
+            service = OrderService(engine, ZoneInfo("Europe/Moscow"))
+            draft = OrderDraft(
+                title="Отдельный заказ M2",
+                description="Только сотрудникам",
+                deadline_date=date(2027, 1, 15),
+            )
+            created = await service.create(
+                employee,
+                "m2-details-create-01",
+                draft,
+                uuid4(),
+                definitions=[field, internal],
+                values={field.id: 150, internal.id: "Секрет"},
+                verified_parties=[VerifiedParty(customer.id, "client")],
+                confirm_required=True,
+            )
+            order_id = UUID(created.data["id"])
+            external = await service.get(customer, order_id)
+            assert "description" not in external.data
+            assert "clientId" not in external.data
+            assert len(external.data["characteristics"]) == 1
+            assert external.data["characteristics"][0]["value"] == 150
+            assert "visible_to" not in external.data["characteristics"][0]["definition"]
+            with pytest.raises(ApiFailure) as hidden:
+                await service.get(other, order_id)
+            assert hidden.value.status == 404
+            assert (await service.list(other, OrderSearch(q="Отдельный")))["totalItems"] == 0
+            assert (await service.list(customer, OrderSearch(q="Отдельный")))["totalItems"] == 1
+            assert (await service.list(customer, OrderSearch(q="Только сотрудникам")))[
+                "totalItems"
+            ] == 0
+            with pytest.raises(ApiFailure) as forbidden_filter:
+                await service.list(customer, OrderSearch(assignee_id=employee.id))
+            assert forbidden_filter.value.status == 403
+            with pytest.raises(ApiFailure) as missing:
+                await service.patch(
+                    employee,
+                    order_id,
+                    "m2-details-patch-000",
+                    None,
+                    OrderPatch(title="Новое"),
+                    uuid4(),
+                )
+            assert missing.value.status == 428
+            patched = await service.patch(
+                employee,
+                order_id,
+                "m2-details-patch-001",
+                created.etag,
+                OrderPatch(title="Новое", deadline_date=None),
+                uuid4(),
+                values={field.id: 200},
+                confirm_required=True,
+            )
+            assert patched.data["number"] == created.data["number"]
+            assert patched.data["deadlineDate"] is None
+            assert patched.etag != created.etag
+            with pytest.raises(ApiFailure) as stale:
+                await service.patch(
+                    employee,
+                    order_id,
+                    "m2-details-patch-002",
+                    created.etag,
+                    OrderPatch(title="Старая редакция"),
+                    uuid4(),
+                )
+            assert stale.value.status == 412
+            assert (await service.get(employee, order_id)).data["title"] == "Новое"
+            replay = await service.patch(
+                employee,
+                order_id,
+                "m2-details-patch-001",
+                created.etag,
+                OrderPatch(title="Новое", deadline_date=None),
+                uuid4(),
+                values={field.id: 200},
+                confirm_required=True,
+            )
+            assert replay == patched
+            copied = await service.copy(
+                employee,
+                order_id,
+                "m2-details-copy-0001",
+                CopySelection(fields={"title", "characteristics"}),
+                uuid4(),
+            )
+            copy_id = UUID(copied.data["id"])
+            assert copied.data["number"] != created.data["number"]
+            assert copied.data["clientId"] is None
+            assert copied.data["description"] == ""
+            assert copied.data["workflowId"] is None
+            assert len(copied.data["characteristics"]) == 2
+            assert copied.data["characteristics"][0]["definition"]["id"] != str(field.id)
+            assert (
+                await query(
+                    local_db,
+                    "SELECT count(*) FROM da_core.order_history WHERE order_id=$1",
+                    copy_id,
+                )
+            )[0][0] == 1
+            with pytest.raises(ApiFailure) as protected:
+                await service.lifecycle(
+                    employee, order_id, "m2-details-delete-001", patched.etag, uuid4(), remove=True
+                )
+            assert protected.value.status == 409
+            revoked = await service.patch(
+                employee,
+                order_id,
+                "m2-details-revoke-01",
+                patched.etag,
+                OrderPatch(),
+                uuid4(),
+                verified_parties=[],
+            )
+            with pytest.raises(ApiFailure) as gone:
+                await service.get(customer, order_id)
+            assert gone.value.status == 404
+            archived = await service.lifecycle(
+                employee, order_id, "m2-details-archive-01", revoked.etag, uuid4(), remove=False
+            )
+            assert archived is not None and archived.data["archived"]
+            assert (await service.list(employee, OrderSearch(q="Новое")))["totalItems"] == 1
+            assert (await service.list(employee, OrderSearch(q="Новое", archived=True)))[
+                "totalItems"
+            ] == 1
+            assert (await service.get(employee, order_id)).data["number"] == created.data["number"]
+            assert (
+                await service.lifecycle(
+                    employee, copy_id, "m2-details-delete-002", copied.etag, uuid4(), remove=True
+                )
+                is None
+            )
+            assert (
+                await service.lifecycle(
+                    employee, copy_id, "m2-details-delete-002", copied.etag, uuid4(), remove=True
+                )
+                is None
+            )
+            with pytest.raises(ApiFailure) as deleted:
+                await service.get(employee, copy_id)
+            assert deleted.value.status == 404
+            ledger = await query(
+                local_db,
+                "SELECT number FROM da_core.order_number_registry WHERE order_id=$1",
+                copy_id,
+            )
+            assert ledger[0]["number"] == copied.data["number"]
+            assert (
+                await query(
+                    local_db,
+                    "SELECT count(*) FROM da_core.order_history WHERE order_id=$1",
+                    copy_id,
+                )
+            )[0][0] == 2
+        finally:
+            await engine.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_m2_number_configuration_and_period_switch_no_reuse(local_db: dict[str, str]) -> None:
+    from datetime import UTC, datetime
+    from zoneinfo import ZoneInfo
+
+    from da_core.db import runtime_engine
+    from da_core.errors import ApiFailure
+    from da_core.order_service import OrderService
+    from da_core.orders_domain import Actor, NumberPolicy, OrderDraft
+
+    actor = Actor(
+        uuid4(),
+        "employee",
+        frozenset(
+            {
+                "orders.read",
+                "orders.write",
+                "orders.internal.read",
+                "orders.numbering.manage",
+            }
+        ),
+    )
+
+    async def scenario() -> None:
+        engine = runtime_engine()
+        assert engine is not None
+        try:
+            service = OrderService(
+                engine, ZoneInfo("Europe/Moscow"), lambda: datetime(2031, 1, 1, tzinfo=UTC)
+            )
+            original, rev = await service.read_number_policy(actor)
+            policy = NumberPolicy(prefix="FIXTURE", year=True, month=False, reset="never", width=4)
+            rev2 = await service.configure_numbering(actor, policy, rev, uuid4())
+            with pytest.raises(ApiFailure) as stale:
+                await service.configure_numbering(actor, policy, rev, uuid4())
+            assert stale.value.status == 412
+            first = await service.create(
+                actor, "m2-policy-example-01", OrderDraft(title="First"), uuid4()
+            )
+            yearly = policy.model_copy(update={"reset": "year"})
+            rev3 = await service.configure_numbering(actor, yearly, rev2, uuid4())
+            second = await service.create(
+                actor, "m2-policy-example-02", OrderDraft(title="Second"), uuid4()
+            )
+            assert first.data["number"] != second.data["number"]
+            assert second.data["number"].startswith("FIXTURE-2031-")
+            await service.configure_numbering(actor, original, rev3, uuid4())
+        finally:
+            await engine.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_m2_template_field_definitions_version_snapshot(local_db: dict[str, str]) -> None:
+    from uuid import uuid4
+
+    from da_core.db import runtime_engine
+    from da_core.errors import ApiFailure
+    from da_core.orders_domain import Actor, FieldDefinition
+    from da_core.template_fields import (
+        read_template_fields,
+        replace_template_fields,
+        snapshot_definitions,
+    )
+    from da_core.workflows import WorkflowInput, create_workflow, get_workflow
+
+    actor = Actor(uuid4(), "employee", frozenset({"workflows.read", "workflows.write"}))
+
+    async def scenario() -> None:
+        engine = runtime_engine()
+        assert engine is not None
+        try:
+            workflow, tag = await create_workflow(
+                engine,
+                actor.id,
+                "m2-template-fields-01",
+                WorkflowInput.model_validate(PAYLOAD),
+                uuid4(),
+            )
+            definition = FieldDefinition(name="Тираж", kind="integer", required=True)
+            result = await replace_template_fields(
+                engine,
+                actor,
+                workflow.id,
+                "m2-template-fields-02",
+                tag,
+                [definition],
+                uuid4(),
+            )
+            assert result.tag != tag
+            assert (await get_workflow(engine, workflow.id))[1] == result.tag
+            assert (await read_template_fields(engine, actor, workflow.id)) == result
+            repeated = await replace_template_fields(
+                engine,
+                actor,
+                workflow.id,
+                "m2-template-fields-02",
+                tag,
+                [definition],
+                uuid4(),
+            )
+            assert repeated == result
+            snapshot = snapshot_definitions(result.definitions)
+            assert snapshot[0].id != definition.id
+            assert snapshot[0].template_definition_id == definition.id
+            changed = definition.model_copy(update={"name": "Количество"})
+            await replace_template_fields(
+                engine,
+                actor,
+                workflow.id,
+                "m2-template-fields-03",
+                result.tag,
+                [changed],
+                uuid4(),
+            )
+            assert snapshot[0].name == "Тираж"
+            assert (await read_template_fields(engine, actor, workflow.id)).definitions[
+                0
+            ].name == "Количество"
+            with pytest.raises(ApiFailure) as denied:
+                await read_template_fields(
+                    engine, Actor(uuid4(), "client", actor.permissions), workflow.id
+                )
+            assert denied.value.status == 403
+        finally:
+            await engine.dispose()
+
+    asyncio.run(scenario())
