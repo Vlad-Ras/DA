@@ -13,6 +13,7 @@ from da_core.material_models import notification_outbox
 from da_core.materials_domain import Audience
 from da_core.order_models import orders, participants
 from da_core.partner_access import task_clause
+from da_core.partner_models import partner_tasks
 from da_core.production_models import order_stages
 from da_core.workspace_domain import deadline_overdue
 from da_core.workspace_models import notification_targets
@@ -168,3 +169,79 @@ async def emit_stage_overdue(
         targets={stage["assignee_id"]},
         event_id=event_id,
     )
+
+
+async def emit_partner_overdue(
+    conn: AsyncConnection,
+    order_id: UUID,
+    task_id: UUID,
+    now: datetime,
+    timezone: ZoneInfo,
+) -> UUID | None:
+    order = await conn.scalar(
+        select(orders.c.id)
+        .where(
+            orders.c.id == order_id,
+            orders.c.archived_at.is_(None),
+            orders.c.deleted_at.is_(None),
+            orders.c.state.not_in(("delivered", "cancelled")),
+        )
+        .with_for_update(skip_locked=True)
+    )
+    if order is None:
+        return None
+    task = (
+        (
+            await conn.execute(
+                select(partner_tasks)
+                .where(
+                    partner_tasks.c.id == task_id,
+                    partner_tasks.c.order_id == order_id,
+                    partner_tasks.c.state.in_(("assigned", "accepted", "rework")),
+                )
+                .with_for_update(skip_locked=True)
+            )
+        )
+        .mappings()
+        .one_or_none()
+    )
+    if task is None or not deadline_overdue(
+        now, timezone, task["deadline_at"], task["deadline_date"]
+    ):
+        return None
+    if not await conn.scalar(select(task_clause(order_id, task["partner_id"], task_id))):
+        return None
+    due = (
+        task["deadline_at"].isoformat()
+        if task["deadline_at"]
+        else task["deadline_date"].isoformat()
+    )
+    event_id = uuid5(NAMESPACE_URL, f"da:partner-overdue:{task_id}:{due}")
+    actor_id = uuid5(NAMESPACE_URL, "da:system:deadline-monitor")
+    await enqueue(
+        conn,
+        order_id=order_id,
+        object_id=task_id,
+        actor_id=actor_id,
+        kind="partner_task.overdue",
+        audience="partner",
+        partner_id=task["partner_id"],
+        partner_task_id=task_id,
+        occurred_at=now,
+        correlation_id=event_id,
+        event_id=event_id,
+    )
+    await enqueue(
+        conn,
+        order_id=order_id,
+        object_id=task_id,
+        actor_id=actor_id,
+        kind="partner_task.overdue",
+        audience="internal",
+        partner_id=None,
+        partner_task_id=task_id,
+        occurred_at=now,
+        correlation_id=event_id,
+        event_id=uuid5(NAMESPACE_URL, f"{event_id}:staff"),
+    )
+    return event_id

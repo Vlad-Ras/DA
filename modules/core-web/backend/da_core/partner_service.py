@@ -6,6 +6,7 @@ from datetime import datetime
 from typing import Any
 from uuid import UUID, uuid4
 
+from pydantic import ValidationError
 from sqlalchemy import exists, func, insert, select, update
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 from sqlalchemy.sql.elements import ColumnElement
@@ -18,7 +19,7 @@ from da_core.materials_domain import DocumentIntent, confirm_pin
 from da_core.models import idempotency, outbox
 from da_core.notification_events import enqueue
 from da_core.order_models import orders, participants
-from da_core.order_service import find
+from da_core.order_service import find, scope
 from da_core.orders_domain import Actor, VerifiedParty, invalid
 from da_core.partner_domain import (
     PartnerTaskDraft,
@@ -296,13 +297,13 @@ class PartnerTaskService:
             or actor.kind not in ("employee", "administrator", "partner")
         ):
             raise forbidden()
-        if actor.internal and order_id is None:
-            raise invalid("Укажите заказ")
         conditions: list[ColumnElement[bool]] = [orders.c.deleted_at.is_(None)]
         if order_id is not None:
             conditions.append(partner_tasks.c.order_id == order_id)
         if state is not None:
             conditions.append(partner_tasks.c.state == state)
+        if actor.internal:
+            conditions.append(scope(actor))
         if actor.kind == "partner":
             conditions.extend(
                 [
@@ -514,3 +515,185 @@ class PartnerTaskService:
                 )
             await remember(conn, actor, current, result, operation, action, reason, correlation)
             return result
+
+    async def patch(
+        self,
+        actor: Actor,
+        order_id: UUID,
+        task_id: UUID,
+        changes: dict[str, Any],
+        key: str,
+        if_match: str | None,
+        correlation: UUID,
+    ) -> PartnerTaskSnapshot:
+        manager(actor)
+        allowed = {"title", "instructions", "requires_material", "deadline_at", "deadline_date"}
+        if not changes or changes.keys() - allowed:
+            raise invalid("Нет допустимых изменений задания")
+        payload = {k: v.isoformat() if hasattr(v, "isoformat") else v for k, v in changes.items()}
+        async with self.engine.begin() as conn:
+            await find(conn, actor, order_id)
+            operation = await reserve(
+                conn,
+                actor,
+                f"partner-task:patch:{task_id}",
+                key,
+                {**payload, "if_match": if_match},
+                PartnerTaskSnapshot,
+            )
+            order = await find(conn, actor, order_id, lock=True)
+            current = await select_task(conn, actor, order_id, task_id)
+            if operation.prior is not None:
+                return operation.prior
+            if (
+                order["archived_at"]
+                or order["blocked_at"]
+                or current.state in ("completed", "withdrawn", "declined")
+            ):
+                raise ApiFailure(409, "TASK_PROTECTED", "Задание закрыто для изменений")
+            etag_check(if_match, current.tag)
+            if current.state not in ("assigned", "rework") and changes.keys() & {
+                "title",
+                "instructions",
+                "requires_material",
+            }:
+                raise ApiFailure(409, "TASK_PROTECTED", "Изменение работы требует явной доработки")
+            try:
+                updated = PartnerTaskSnapshot.model_validate({**current.model_dump(), **changes})
+            except ValidationError:
+                raise invalid("Некорректные поля задания") from None
+            now = self.clock()
+            row = (
+                (
+                    await conn.execute(
+                        update(partner_tasks)
+                        .where(partner_tasks.c.id == task_id)
+                        .values(
+                            title=updated.title,
+                            instructions=updated.instructions,
+                            requires_material=updated.requires_material,
+                            deadline_at=updated.deadline_at,
+                            deadline_date=updated.deadline_date,
+                            revision=current.revision + 1,
+                            updated_at=now,
+                        )
+                        .returning(*partner_tasks.c)
+                    )
+                )
+                .mappings()
+                .one()
+            )
+            result = PartnerTaskSnapshot.model_validate(row)
+            action = (
+                "deadline.update"
+                if changes.keys() <= {"deadline_at", "deadline_date"}
+                else "update"
+            )
+            await remember(conn, actor, current, result, operation, action, None, correlation)
+            return result
+
+    async def history(
+        self,
+        actor: Actor,
+        order_id: UUID,
+        task_id: UUID,
+        page: int,
+        size: int,
+    ) -> dict[str, Any]:
+        actor.require("orders.partner_tasks.read")
+        if page < 1 or not 1 <= size <= 100 or (page - 1) * size > 2**63 - 1:
+            raise invalid("Некорректная страница")
+        async with self.engine.begin() as conn:
+            await find(conn, actor, order_id, lock=True)
+            await select_task(conn, actor, order_id, task_id)
+            conditions = [partner_task_history.c.task_id == task_id]
+            total = await conn.scalar(
+                select(func.count()).select_from(partner_task_history).where(*conditions)
+            )
+            events = (
+                (
+                    await conn.execute(
+                        select(partner_task_history)
+                        .where(*conditions)
+                        .order_by(partner_task_history.c.revision.desc())
+                        .offset((page - 1) * size)
+                        .limit(size)
+                    )
+                )
+                .mappings()
+                .all()
+            )
+            revisions = [r["revision"] for r in events if r["action"] == "submit"]
+            submissions = {}
+            outputs: dict[int, list[dict[str, str]]] = {}
+            if revisions:
+                rows = (
+                    await conn.execute(
+                        select(partner_task_submissions).where(
+                            partner_task_submissions.c.task_id == task_id,
+                            partner_task_submissions.c.submission_revision.in_(revisions),
+                        )
+                    )
+                ).mappings()
+                submissions = {r["submission_revision"]: r["text"] for r in rows}
+                source = partner_task_results.join(
+                    document_links, document_links.c.id == partner_task_results.c.link_id
+                )
+                conditions2 = [
+                    partner_task_results.c.task_id == task_id,
+                    partner_task_results.c.submission_revision.in_(revisions),
+                    document_links.c.partner_task_id == task_id,
+                ]
+                if not actor.internal:
+                    conditions2.extend(
+                        [
+                            document_links.c.state == "active",
+                            document_links.c.partner_id == actor.id,
+                        ]
+                    )
+                for row in (
+                    await conn.execute(
+                        select(
+                            partner_task_results.c.submission_revision,
+                            partner_task_results.c.link_id,
+                            partner_task_results.c.version_id,
+                        )
+                        .select_from(source)
+                        .where(*conditions2)
+                    )
+                ).mappings():
+                    outputs.setdefault(row["submission_revision"], []).append(
+                        {
+                            "linkId": str(row["link_id"]),
+                            "versionId": str(row["version_id"]),
+                        }
+                    )
+            return {
+                "data": [
+                    {
+                        "id": str(r["id"]),
+                        "revision": r["revision"],
+                        "action": r["action"],
+                        "state": r["after"]["state"],
+                        "reason": r["reason"],
+                        "createdAt": r["occurred_at"].isoformat().replace("+00:00", "Z"),
+                        **(
+                            {"actorId": str(r["actor_id"])}
+                            if actor.internal or actor.id == r["actor_id"]
+                            else {}
+                        ),
+                        **(
+                            {
+                                "resultText": submissions[r["revision"]],
+                                "results": outputs.get(r["revision"], []),
+                            }
+                            if r["revision"] in submissions
+                            else {}
+                        ),
+                    }
+                    for r in events
+                ],
+                "totalItems": total,
+                "page": page,
+                "pageSize": size,
+            }

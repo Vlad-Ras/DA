@@ -2327,7 +2327,7 @@ def test_m6_personal_preferences_recipient_dedup_and_current_scope(local_db) -> 
 
 
 def test_m6_partner_task_results_rework_and_revocation(local_db) -> None:
-    from datetime import UTC, datetime
+    from datetime import UTC, date, datetime
     from unittest.mock import AsyncMock
     from uuid import UUID
     from zoneinfo import ZoneInfo
@@ -2338,6 +2338,7 @@ def test_m6_partner_task_results_rework_and_revocation(local_db) -> None:
     from da_core.document_service import DocumentService
     from da_core.errors import ApiFailure
     from da_core.materials_domain import PinReceipt
+    from da_core.notification_events import emit_partner_overdue
     from da_core.order_service import OrderService
     from da_core.orders_domain import Actor, OrderDraft, VerifiedParty
     from da_core.partner_domain import PartnerTaskDraft
@@ -2493,6 +2494,24 @@ def test_m6_partner_task_results_rework_and_revocation(local_db) -> None:
                     result_text="Без файла",
                 )
             assert error.value.status == 409
+
+            started = await tasks.patch(
+                staff,
+                oid,
+                material.id,
+                {"deadline_date": date(2020, 1, 1)},
+                "m6-partner-deadline",
+                started.tag,
+                uuid4(),
+            )
+            async with engine.begin() as conn:
+                overdue = await emit_partner_overdue(
+                    conn, oid, material.id, datetime.now(UTC), ZoneInfo("Europe/Moscow")
+                )
+                repeat = await emit_partner_overdue(
+                    conn, oid, material.id, datetime.now(UTC), ZoneInfo("Europe/Moscow")
+                )
+                assert overdue is not None and repeat == overdue
 
             async def refresh(token):
                 assert token == "fixture-partner"

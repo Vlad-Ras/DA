@@ -57,6 +57,8 @@ def source_permission(kind: str) -> str | None:
         "partner_task.review.complete",
         "partner_task.review.rework",
         "partner_task.deadline.update",
+        "partner_task.update",
+        "partner_task.overdue",
     ):
         return "orders.partner_tasks.read"
     if kind in (

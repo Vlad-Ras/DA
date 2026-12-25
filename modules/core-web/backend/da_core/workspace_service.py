@@ -207,6 +207,8 @@ def inbox_scope(actor: Actor) -> ColumnElement[bool]:
                         "partner_task.review.complete",
                         "partner_task.review.rework",
                         "partner_task.deadline.update",
+                        "partner_task.update",
+                        "partner_task.overdue",
                     )
                 ),
                 exists(
