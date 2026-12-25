@@ -22,6 +22,8 @@ from da_core.audit_delivery import deliver_loop
 from da_core.auth import AuthClient
 from da_core.db import database_ready, runtime_engine
 from da_core.errors import ApiFailure, error, unavailable
+from da_core.file_storage import FileStorageClient
+from da_core.material_api import build_material_router
 from da_core.order_api import build_router
 from da_core.order_service import OrderService
 from da_core.production_api import build_production_router
@@ -34,11 +36,13 @@ def create_app(
     web_root: Path | None = None,
     *,
     auth_transport: httpx.AsyncBaseTransport | None = None,
+    storage_transport: httpx.AsyncBaseTransport | None = None,
     run_outbox_worker: bool = True,
 ) -> FastAPI:
     root = web_root if web_root is not None else Path("/da/web")
     engine = runtime_engine()
     auth = AuthClient(auth_transport)
+    storage = FileStorageClient(storage_transport)
     order_service = None
     if engine is not None:
         try:
@@ -174,7 +178,8 @@ def create_app(
         return JSONResponse(content=result.model_dump(mode="json"), headers={"ETag": tag})
 
     app.include_router(build_router(auth, engine, order_service))
-    app.include_router(build_production_router(auth, engine, order_service))
+    app.include_router(build_production_router(auth, engine, order_service, storage))
+    app.include_router(build_material_router(auth, engine, storage))
     if (root / "assets").is_dir():
         app.mount("/assets", StaticFiles(directory=root / "assets"), name="web-assets")
     return app

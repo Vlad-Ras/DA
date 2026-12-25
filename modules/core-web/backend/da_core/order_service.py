@@ -32,6 +32,7 @@ from sqlalchemy.sql.elements import ColumnElement
 
 from da_core.errors import ApiFailure, etag_check, forbidden, not_found
 from da_core.idempotency import Reservation, reserve
+from da_core.material_models import document_links, order_comments
 from da_core.models import idempotency, outbox
 from da_core.order_models import (
     number_policy,
@@ -1177,12 +1178,26 @@ class OrderService:
                         exists(select(order_stages.c.id).where(order_stages.c.order_id == order_id))
                     )
                 )
+                has_materials = await conn.scalar(
+                    select(
+                        exists(
+                            select(document_links.c.id).where(
+                                document_links.c.order_id == order_id,
+                                document_links.c.state != "cancelled",
+                            )
+                        )
+                        | exists(
+                            select(order_comments.c.id).where(order_comments.c.order_id == order_id)
+                        )
+                    )
+                )
                 if (
                     previous.state != "draft"
                     or previous.parties
                     or previous.workflow_id
                     or has_relation
                     or has_stage
+                    or has_materials
                 ):
                     raise ApiFailure(409, "ORDER_PROTECTED", "Заказ имеет защищённые связи")
             elif previous.archived_at is not None:

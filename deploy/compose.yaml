@@ -64,6 +64,8 @@ services:
       <<: *app-env
       DA_A_TO_D_TOKEN: "${DA_A_TO_D_TOKEN:-}"
       DA_D_TO_A_TOKEN: "${DA_D_TO_A_TOKEN:-}"
+      DA_A_TO_B_TOKEN: "${DA_A_TO_B_TOKEN:-}"
+      DA_B_TO_A_TOKEN: "${DA_B_TO_A_TOKEN:-}"
       DA_ORGANIZATION_TIMEZONE: "${DA_ORGANIZATION_TIMEZONE:-Europe/Moscow}"
       DA_DB_USER: da_core
       DA_DB_SCHEMA: da_core
@@ -75,6 +77,8 @@ services:
     image: "da/files:${DA_FILES_TAG:?release tag required}"
     environment:
       <<: *app-env
+      DA_A_TO_B_TOKEN: "${DA_A_TO_B_TOKEN:-}"
+      DA_B_TO_A_TOKEN: "${DA_B_TO_A_TOKEN:-}"
       DA_DB_USER: da_files
       DA_DB_SCHEMA: da_files
       DA_DB_PASSWORD: "${DA_FILES_DB_PASSWORD:?set in private env}"

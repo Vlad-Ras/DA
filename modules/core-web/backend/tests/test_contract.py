@@ -50,7 +50,7 @@ def validate_response(doc: dict[str, Any], path: str, method: str, status: int, 
 def test_order_route_contract_and_scoped_service_identity(
     contract: dict[str, Any], tmp_path: Path
 ) -> None:
-    assert contract["info"]["version"] == "0.3.0"
+    assert contract["info"]["version"] == "0.4.0"
     # In-process schema only: production docs and OpenAPI URLs stay disabled.
     routes = {
         (path, method)
@@ -82,12 +82,31 @@ def test_order_route_contract_and_scoped_service_identity(
         "/api/v1/orders/{id}/stages/{stageId}/deadline": {"patch"},
         "/api/v1/orders/{id}/corrections": {"post"},
         "/internal/v1/orders/{id}/access/{userId}": {"get"},
+        "/api/v1/orders/{id}/documents": {"get", "post"},
+        "/api/v1/orders/{id}/documents/{linkId}": {"patch", "delete"},
+        "/api/v1/orders/{id}/documents/{linkId}/versions": {"post"},
+        "/api/v1/orders/{id}/documents/{linkId}/reconcile": {"post"},
+        "/api/v1/orders/{id}/documents/{linkId}/approvals": {"get", "post"},
+        "/api/v1/orders/{id}/comments": {"get", "post"},
+        "/api/v1/orders/{id}/comments/{commentId}": {"patch", "delete"},
+        "/api/v1/orders/{id}/comments/{commentId}/history": {"get"},
+        "/internal/v1/files/{fileId}/versions/{versionId}/protection": {"get"},
+        "/internal/v1/orders/{id}/files/{fileId}/versions/{versionId}/access/{userId}": {"post"},
     }
     for path, methods in required.items():
         for method in methods:
             assert (path, method) in routes and method in contract["paths"][path]
     assert ("/internal/v1/audit/events", "post") not in routes
     assert ("/internal/v1/users/{id}/identity", "get") not in routes
+    pin = "/internal/v1/files/{fileId}/versions/{versionId}/pins/{linkId}"
+    assert (pin, "put") not in routes  # B owns physical pin.
+    assert contract["paths"][pin]["put"]["security"] == [
+        {"aFilesServiceAuth": [], "bearerAuth": []}
+    ]
+    assert contract["paths"]["/internal/v1/files/{fileId}/versions/{versionId}/protection"]["get"][
+        "security"
+    ] == [{"bCoreServiceAuth": []}]
+
     assert contract["paths"]["/internal/v1/audit/events"]["post"]["security"] == [
         {"aServiceAuth": []}
     ]

@@ -7,6 +7,8 @@ const keys = [
   "production",
   "history",
   "related",
+  "materials",
+  "discussions",
 ] as const;
 type Key = (typeof keys)[number];
 type Layout = { order: Key[]; collapsed: Key[] };

@@ -77,7 +77,15 @@ describe("Персональное расположение карточки", (
         collapsed: ["participants", "secret"],
       }),
     ).toEqual({
-      order: ["history", "overview", "participants", "production", "related"],
+      order: [
+        "history",
+        "overview",
+        "participants",
+        "production",
+        "related",
+        "materials",
+        "discussions",
+      ],
       collapsed: ["participants"],
     });
   });

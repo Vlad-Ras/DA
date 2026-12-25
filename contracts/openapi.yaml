@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: DA API
-  version: 0.3.0
+  version: 0.4.0
   description: 'Единый проект REST-контракта для согласования командой DA по ТЗ 1.0; язык и стек реализации
     модулей свободны. A — заказы и web, B — файлы, D — идентификация и администрирование, C — desktop-клиент
     потребляет те же API. Все идентификаторы UUID, даты ISO 8601 UTC (Z), размеры в байтах int64. Все
@@ -793,7 +793,8 @@ paths:
       operationId: listOrderComment
       tags:
       - A
-      description: Внешним пользователям — только external. internal требует orders.internal.read.
+      description: Внутренние, клиентские и отдельные партнёрские области, текущие полномочия до подсчётов.
+        Партнёру требуется назначенная работа.
       responses:
         '200':
           description: Успешно
@@ -845,12 +846,20 @@ paths:
       - $ref: '#/components/parameters/ResourceId'
       - $ref: '#/components/parameters/Page'
       - $ref: '#/components/parameters/PageSize'
+      - name: stageId
+        in: query
+        required: false
+        schema:
+          type: string
+          format: uuid
       x-required-permission: comments.read
     post:
       operationId: createComment
       tags:
       - A
-      description: Внешние пользователи — только external; internal требует orders.internal.read.
+      description: Старый visibility сохраняется. internal — сотрудник с явным правом; external без audience
+        допустим только для клиента или назначенного партнёра собственной области. Сотрудник external
+        указывает audience. partnerId обязателен только для partner; scope неизменяем.
       responses:
         '201':
           description: Успешно
@@ -858,7 +867,11 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Comment'
-          headers: {}
+          headers:
+            ETag:
+              schema:
+                type: string
+              description: Сильный ETag ресурса
         '400':
           $ref: '#/components/responses/Error400'
         '500':
@@ -3755,6 +3768,807 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/CorrectionInput'
+  /api/v1/orders/{id}/documents:
+    get:
+      operationId: listDocumentLinks
+      tags:
+      - A
+      description: Текущая видимость проверяется до подсчётов. Внешним только активные разрешённые ссылки.
+      parameters:
+      - $ref: '#/components/parameters/ResourceId'
+      - $ref: '#/components/parameters/Page'
+      - $ref: '#/components/parameters/PageSize'
+      - name: stageId
+        in: query
+        required: false
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: Успешно
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DocumentLinkPage'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+        default:
+          $ref: '#/components/responses/ApiError'
+      x-required-permission: orders.documents.read
+    post:
+      operationId: createDocumentLink
+      tags:
+      - A
+      description: A фиксирует pending и обращается к B с уникальным linkId. 202 не означает готовность.
+        Повтор ключа возвращает текущее состояние; без B новое закрепление не подтверждается.
+      parameters:
+      - $ref: '#/components/parameters/ResourceId'
+      - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '201':
+          description: Создано
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DocumentLink'
+          headers:
+            ETag:
+              schema:
+                type: string
+              description: Сильный ETag ресурса
+        '202':
+          description: Подтверждение хранилища ожидается; файл пока не готов
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DocumentLink'
+          headers:
+            ETag:
+              schema:
+                type: string
+              description: Сильный ETag ресурса
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+        default:
+          $ref: '#/components/responses/ApiError'
+      x-required-permission: orders.documents.manage
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DocumentLinkInput'
+  /api/v1/orders/{id}/documents/{linkId}:
+    patch:
+      operationId: patchDocumentLink
+      tags:
+      - A
+      description: Изменяются только логические метаданные; физическая видимость B не расширяется.
+      parameters:
+      - $ref: '#/components/parameters/ResourceId'
+      - name: linkId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - $ref: '#/components/parameters/IdempotencyKey'
+      - $ref: '#/components/parameters/IfMatch'
+      responses:
+        '200':
+          description: Успешно
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DocumentLink'
+          headers:
+            ETag:
+              schema:
+                type: string
+              description: Сильный ETag ресурса
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+        default:
+          $ref: '#/components/responses/ApiError'
+      x-required-permission: orders.documents.manage
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DocumentLinkPatch'
+    delete:
+      operationId: retireDocumentLink
+      tags:
+      - A
+      description: Логическое снятие связи, версия и история остаются закреплены.
+      parameters:
+      - $ref: '#/components/parameters/ResourceId'
+      - name: linkId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - $ref: '#/components/parameters/IdempotencyKey'
+      - $ref: '#/components/parameters/IfMatch'
+      responses:
+        '204':
+          description: Выполнено
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+        default:
+          $ref: '#/components/responses/ApiError'
+      x-required-permission: orders.documents.manage
+  /api/v1/orders/{id}/documents/{linkId}/versions:
+    post:
+      operationId: replaceDocumentVersion
+      tags:
+      - A
+      description: Явное закрепление новой версии того же файла. После подтверждения предыдущая связь
+        архивируется, её решения не наследуются.
+      parameters:
+      - $ref: '#/components/parameters/ResourceId'
+      - name: linkId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - $ref: '#/components/parameters/IdempotencyKey'
+      - $ref: '#/components/parameters/IfMatch'
+      responses:
+        '201':
+          description: Создано
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DocumentLink'
+          headers:
+            ETag:
+              schema:
+                type: string
+              description: Сильный ETag ресурса
+        '202':
+          description: Подтверждение хранилища ожидается; файл пока не готов
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DocumentLink'
+          headers:
+            ETag:
+              schema:
+                type: string
+              description: Сильный ETag ресурса
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+        default:
+          $ref: '#/components/responses/ApiError'
+      x-required-permission: orders.documents.manage
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DocumentVersionInput'
+  /api/v1/orders/{id}/documents/{linkId}/reconcile:
+    post:
+      operationId: reconcileDocumentPin
+      tags:
+      - A
+      description: Проверяет существующее закрепление по linkId, без повторного создания или автоматической
+        очистки.
+      parameters:
+      - $ref: '#/components/parameters/ResourceId'
+      - name: linkId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: Успешно
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DocumentLink'
+          headers:
+            ETag:
+              schema:
+                type: string
+              description: Сильный ETag ресурса
+        '202':
+          description: Подтверждение хранилища ожидается; файл пока не готов
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DocumentLink'
+          headers:
+            ETag:
+              schema:
+                type: string
+              description: Сильный ETag ресурса
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+        default:
+          $ref: '#/components/responses/ApiError'
+      x-required-permission: orders.documents.manage
+  /api/v1/orders/{id}/documents/{linkId}/approvals:
+    get:
+      operationId: listDocumentApprovals
+      tags:
+      - A
+      description: Решения относятся к конкретной версии и текущим правам.
+      parameters:
+      - $ref: '#/components/parameters/ResourceId'
+      - name: linkId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: Успешно
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DocumentApprovals'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+        default:
+          $ref: '#/components/responses/ApiError'
+      x-required-permission: orders.documents.read
+    post:
+      operationId: approveDocumentVersion
+      tags:
+      - A
+      description: Явное решение сотрудника или клиента по одной закреплённой версии; проверяются режим,
+        видимость и текущая роль.
+      parameters:
+      - $ref: '#/components/parameters/ResourceId'
+      - name: linkId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - $ref: '#/components/parameters/IdempotencyKey'
+      - $ref: '#/components/parameters/IfMatch'
+      responses:
+        '200':
+          description: Успешно
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DocumentLink'
+          headers:
+            ETag:
+              schema:
+                type: string
+              description: Сильный ETag ресурса
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+        default:
+          $ref: '#/components/responses/ApiError'
+      x-required-permission: orders.documents.approve
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DocumentApprovalInput'
+  /api/v1/orders/{id}/comments/{commentId}:
+    patch:
+      operationId: editOrderComment
+      tags:
+      - A
+      description: Автор либо сотрудник с comments.manage; неизменная аудитория, история, только видимые
+        активные вложения.
+      parameters:
+      - $ref: '#/components/parameters/ResourceId'
+      - name: commentId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - $ref: '#/components/parameters/IdempotencyKey'
+      - $ref: '#/components/parameters/IfMatch'
+      responses:
+        '200':
+          description: Успешно
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Comment'
+          headers:
+            ETag:
+              schema:
+                type: string
+              description: Сильный ETag ресурса
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+        default:
+          $ref: '#/components/responses/ApiError'
+      x-required-permission: comments.write
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CommentPatch'
+    delete:
+      operationId: deleteOrderComment
+      tags:
+      - A
+      description: Логическое удаление автором либо сотрудником с comments.manage; история сохраняется.
+      parameters:
+      - $ref: '#/components/parameters/ResourceId'
+      - name: commentId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - $ref: '#/components/parameters/IdempotencyKey'
+      - $ref: '#/components/parameters/IfMatch'
+      responses:
+        '204':
+          description: Выполнено
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+        default:
+          $ref: '#/components/responses/ApiError'
+      x-required-permission: comments.write
+  /api/v1/orders/{id}/comments/{commentId}/history:
+    get:
+      operationId: listCommentHistory
+      tags:
+      - A
+      description: Автор или уполномоченный модератор в текущей области; удалённая история только модератору.
+      parameters:
+      - $ref: '#/components/parameters/ResourceId'
+      - name: commentId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - $ref: '#/components/parameters/Page'
+      - $ref: '#/components/parameters/PageSize'
+      responses:
+        '200':
+          description: Успешно
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CommentHistoryPage'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+        default:
+          $ref: '#/components/responses/ApiError'
+      x-required-permission: comments.read
+  /internal/v1/files/{fileId}/versions/{versionId}/pins/{linkId}:
+    put:
+      operationId: pinFileVersion
+      tags:
+      - B
+      description: Только A с отдельным служебным секретом и действующей пользовательской Bearer. B проверяет
+        пользователя через D, проверяет готовность, принадлежность заказу и атомарно закрепляет точную
+        версию против очистки. Идемпотентность linkId, UUID файла и версии.
+      parameters:
+      - name: fileId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: versionId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: linkId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: Успешно
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PinReceipt'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+        default:
+          $ref: '#/components/responses/ApiError'
+      x-required-permission: files.read
+      security:
+      - aFilesServiceAuth: []
+        bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PinInput'
+    get:
+      operationId: getFileVersionPin
+      tags:
+      - B
+      description: Только A. Сверка результата по linkId, не повторяет создание. 404 не разрешает необратимое
+        удаление pending.
+      parameters:
+      - name: fileId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: versionId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: linkId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: Успешно
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PinReceipt'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+        default:
+          $ref: '#/components/responses/ApiError'
+      security:
+      - aFilesServiceAuth: []
+  /internal/v1/files/{fileId}/versions/{versionId}/protection:
+    get:
+      operationId: checkVersionProtection
+      tags:
+      - A
+      description: Только B. Pending, active и retired защищены. При любой недоступности A, неизвестном
+        ответе либо protected=true B откладывает физическую очистку.
+      parameters:
+      - name: fileId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: versionId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: Успешно
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VersionProtection'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+        default:
+          $ref: '#/components/responses/ApiError'
+      security:
+      - bCoreServiceAuth: []
+  /internal/v1/orders/{id}/files/{fileId}/versions/{versionId}/access/{userId}:
+    post:
+      operationId: checkVersionBusinessAccess
+      tags:
+      - A
+      description: Только B, после текущей проверки пользователя и files.read + orders.documents.read
+        через D. B передаёт подтверждённый kind и internalRead. A проверяет бизнес-членство и видимость
+        точной версии; B дополнительно проверяет свой объект, нет циклического вызова D.
+      parameters:
+      - $ref: '#/components/parameters/ResourceId'
+      - name: fileId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: versionId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: userId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: Успешно
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VersionBusinessAccess'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+        default:
+          $ref: '#/components/responses/ApiError'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/VersionBusinessAccessInput'
+      security:
+      - bCoreServiceAuth: []
 components:
   securitySchemes:
     bearerAuth:
@@ -3778,6 +4592,16 @@ components:
       in: header
       name: X-Service-Token
       description: Отдельный scoped DA_D_TO_A_TOKEN, только D→A. Не общий секрет других модулей.
+    aFilesServiceAuth:
+      type: apiKey
+      in: header
+      name: X-Service-Token
+      description: Отдельный scoped DA_A_TO_B_TOKEN, только A↔B, не общий и не A↔D секрет.
+    bCoreServiceAuth:
+      type: apiKey
+      in: header
+      name: X-Service-Token
+      description: Отдельный scoped DA_B_TO_A_TOKEN, только A↔B, не общий и не A↔D секрет.
   schemas:
     Error:
       type: object
@@ -4038,8 +4862,8 @@ components:
             - approvals
           uniqueItems: true
           minItems: 1
-          description: materials/approvals недоступны до интеграции M5; завершение не подтверждается без
-            проверки.
+          description: materials/approvals проверяются по закреплённым готовым версиям; approvals требует
+            явно настроенный режим.
         dependsOnPositions:
           type: array
           items:
@@ -4048,6 +4872,16 @@ components:
           uniqueItems: true
           description: Позиции внутри одного снимка. Отсутствие — последовательный legacy процесс; []
             — независимый этап. Циклы запрещены.
+        approvalMode:
+          type: string
+          enum:
+          - none
+          - employee
+          - client
+          - both
+          nullable: true
+          description: Не задано у старых версий; этап с approvals не завершится без явной настройки процесса
+            и одобрения.
       required:
       - id
       - name
@@ -4108,12 +4942,34 @@ components:
           enum:
           - internal
           - external
+        audience:
+          type: string
+          enum:
+          - internal
+          - client
+          - partner
+        partnerId:
+          type: string
+          format: uuid
+          nullable: true
+        stageId:
+          type: string
+          format: uuid
+          nullable: true
+        attachmentLinkIds:
+          type: array
+          items:
+            type: string
+            format: uuid
+          maxItems: 100
+          uniqueItems: true
       required:
       - text
       - visibility
       additionalProperties: false
-      description: Клиент и партнёр могут создавать только external комментарии в доступном заказе. internal
-        доступны только сотрудникам с правом чтения внутренних сведений.
+      description: Старый visibility сохраняется. internal — сотрудник с явным правом; external без audience
+        допустим только для клиента или назначенного партнёра собственной области. Сотрудник external
+        указывает audience. partnerId обязателен только для partner; scope неизменяем.
     Comment:
       type: object
       properties:
@@ -4135,6 +4991,34 @@ components:
         createdAt:
           type: string
           format: date-time
+        audience:
+          type: string
+          enum:
+          - internal
+          - client
+          - partner
+        partnerId:
+          type: string
+          format: uuid
+          nullable: true
+        stageId:
+          type: string
+          format: uuid
+          nullable: true
+        attachmentLinkIds:
+          type: array
+          items:
+            type: string
+            format: uuid
+          maxItems: 100
+          uniqueItems: true
+        updatedAt:
+          type: string
+          format: date-time
+        revision:
+          type: integer
+          format: int64
+          minimum: 1
       additionalProperties: false
       required:
       - text
@@ -4142,6 +5026,10 @@ components:
       - id
       - authorId
       - createdAt
+      - audience
+      - updatedAt
+      - revision
+      - attachmentLinkIds
     History:
       type: object
       properties:
@@ -4766,8 +5654,8 @@ components:
             - approvals
           uniqueItems: true
           minItems: 1
-          description: materials/approvals недоступны до интеграции M5; завершение не подтверждается без
-            проверки.
+          description: materials/approvals проверяются по закреплённым готовым версиям; approvals требует
+            явно настроенный режим.
         dependsOnPositions:
           type: array
           items:
@@ -4776,6 +5664,16 @@ components:
           uniqueItems: true
           description: Позиции внутри одного снимка. Отсутствие — последовательный legacy процесс; []
             — независимый этап. Циклы запрещены.
+        approvalMode:
+          type: string
+          enum:
+          - none
+          - employee
+          - client
+          - both
+          nullable: true
+          description: Не задано у старых версий; этап с approvals не завершится без явной настройки процесса
+            и одобрения.
       additionalProperties: false
       required:
       - name
@@ -4816,6 +5714,10 @@ components:
       - orders.stages.assign
       - orders.lifecycle.manage
       - orders.defect.manage
+      - orders.documents.read
+      - orders.documents.manage
+      - orders.documents.approve
+      - comments.manage
     CurrentUser:
       type: object
       properties:
@@ -4973,7 +5875,8 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/OrderCharacteristicInput'
-          description: Явная замена видимого пользователю набора характеристик; скрытые определения и значения сохраняются. При конфликте ввод остаётся у клиента.
+          description: Явная замена видимого пользователю набора характеристик; скрытые определения и
+            значения сохраняются. При конфликте ввод остаётся у клиента.
         confirmRequired:
           type: boolean
           default: false
@@ -5745,8 +6648,8 @@ components:
             - approvals
           uniqueItems: true
           minItems: 1
-          description: materials/approvals недоступны до интеграции M5; завершение не подтверждается без
-            проверки.
+          description: materials/approvals проверяются по закреплённым готовым версиям; approvals требует
+            явно настроенный режим.
         dependsOnPositions:
           type: array
           items:
@@ -5775,6 +6678,16 @@ components:
           type: boolean
         needsReview:
           type: boolean
+        approvalMode:
+          type: string
+          enum:
+          - none
+          - employee
+          - client
+          - both
+          nullable: true
+          description: Не задано у старых версий; этап с approvals не завершится без явной настройки процесса
+            и одобрения.
       required:
       - id
       - name
@@ -5897,6 +6810,466 @@ components:
           additionalProperties: false
       required: []
       additionalProperties: false
+    DocumentLinkInput:
+      type: object
+      properties:
+        fileId:
+          type: string
+          format: uuid
+        versionId:
+          type: string
+          format: uuid
+        stageId:
+          type: string
+          format: uuid
+          nullable: true
+        category:
+          type: string
+          enum:
+          - initial
+          - working
+          - partner
+          - final
+          - other
+        group:
+          type: string
+          maxLength: 128
+          nullable: true
+        required:
+          type: boolean
+          default: false
+        audiences:
+          type: array
+          items:
+            type: string
+            enum:
+            - internal
+            - client
+            - partner
+          maxItems: 3
+          minItems: 1
+          uniqueItems: true
+        partnerId:
+          type: string
+          format: uuid
+          nullable: true
+        approvalMode:
+          type: string
+          enum:
+          - none
+          - employee
+          - client
+          - both
+          default: none
+          description: Для этапа совпадает с настройкой процесса. Для материала заказа вне этапа задаётся
+            явно.
+      additionalProperties: false
+      required:
+      - fileId
+      - versionId
+      - category
+      - audiences
+    DocumentLinkPatch:
+      type: object
+      properties:
+        category:
+          type: string
+          enum:
+          - initial
+          - working
+          - partner
+          - final
+          - other
+        group:
+          type: string
+          maxLength: 128
+          nullable: true
+        required:
+          type: boolean
+          default: false
+        audiences:
+          type: array
+          items:
+            type: string
+            enum:
+            - internal
+            - client
+            - partner
+          maxItems: 3
+          minItems: 1
+          uniqueItems: true
+        partnerId:
+          type: string
+          format: uuid
+          nullable: true
+      additionalProperties: false
+      required: []
+    DocumentVersionInput:
+      type: object
+      properties:
+        versionId:
+          type: string
+          format: uuid
+      additionalProperties: false
+      required:
+      - versionId
+    DocumentLink:
+      type: object
+      properties:
+        fileId:
+          type: string
+          format: uuid
+        versionId:
+          type: string
+          format: uuid
+        stageId:
+          type: string
+          format: uuid
+          nullable: true
+        category:
+          type: string
+          enum:
+          - initial
+          - working
+          - partner
+          - final
+          - other
+        group:
+          type: string
+          maxLength: 128
+          nullable: true
+        required:
+          type: boolean
+          default: false
+        audiences:
+          type: array
+          items:
+            type: string
+            enum:
+            - internal
+            - client
+            - partner
+          maxItems: 3
+          minItems: 1
+          uniqueItems: true
+        partnerId:
+          type: string
+          format: uuid
+          nullable: true
+        approvalMode:
+          type: string
+          enum:
+          - none
+          - employee
+          - client
+          - both
+          default: none
+          description: Для этапа совпадает с настройкой процесса. Для материала заказа вне этапа задаётся
+            явно.
+        id:
+          type: string
+          format: uuid
+        state:
+          type: string
+          enum:
+          - pending
+          - active
+          - retired
+          - cancelled
+        name:
+          type: string
+          maxLength: 255
+          nullable: true
+        size:
+          type: integer
+          format: int64
+          minimum: 5000
+          maximum: 5000000000
+          nullable: true
+        sha256:
+          type: string
+          pattern: ^[a-f0-9]{64}$
+          nullable: true
+        revision:
+          type: integer
+          format: int64
+          minimum: 1
+        replacesId:
+          type: string
+          format: uuid
+          nullable: true
+      additionalProperties: false
+      required:
+      - id
+      - fileId
+      - versionId
+      - category
+      - state
+      - revision
+      - required
+      - approvalMode
+      - name
+      - size
+      - sha256
+    DocumentLinkPage:
+      type: object
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/DocumentLink'
+        totalItems:
+          type: integer
+          format: int64
+          minimum: 0
+        page:
+          type: integer
+          format: int64
+          minimum: 1
+        pageSize:
+          type: integer
+          format: int64
+          minimum: 1
+          maximum: 100
+      additionalProperties: false
+      required:
+      - data
+      - totalItems
+      - page
+      - pageSize
+    DocumentApprovalInput:
+      type: object
+      properties:
+        versionId:
+          type: string
+          format: uuid
+        decision:
+          type: string
+          enum:
+          - approved
+          - rejected
+        reason:
+          type: string
+          maxLength: 4000
+          nullable: true
+      additionalProperties: false
+      required:
+      - versionId
+      - decision
+    DocumentApproval:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        versionId:
+          type: string
+          format: uuid
+        actorId:
+          type: string
+          format: uuid
+        role:
+          type: string
+          enum:
+          - employee
+          - client
+        decision:
+          type: string
+          enum:
+          - approved
+          - rejected
+        reason:
+          type: string
+          maxLength: 4000
+          nullable: true
+        createdAt:
+          type: string
+          format: date-time
+      additionalProperties: false
+      required:
+      - id
+      - versionId
+      - actorId
+      - role
+      - decision
+      - createdAt
+    DocumentApprovals:
+      type: object
+      properties:
+        satisfied:
+          type: boolean
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/DocumentApproval'
+      additionalProperties: false
+      required:
+      - satisfied
+      - data
+    CommentPatch:
+      type: object
+      properties:
+        text:
+          type: string
+          minLength: 1
+          maxLength: 10000
+        attachmentLinkIds:
+          type: array
+          items:
+            type: string
+            format: uuid
+          maxItems: 100
+          uniqueItems: true
+      additionalProperties: false
+      required: []
+    CommentHistoryEntry:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        actorId:
+          type: string
+          format: uuid
+        revision:
+          type: integer
+          format: int64
+          minimum: 1
+        action:
+          type: string
+          enum:
+          - comment.create
+          - comment.edit
+          - comment.delete
+        createdAt:
+          type: string
+          format: date-time
+        before:
+          allOf:
+          - $ref: '#/components/schemas/Comment'
+          nullable: true
+        after:
+          $ref: '#/components/schemas/Comment'
+      additionalProperties: false
+      required:
+      - id
+      - actorId
+      - revision
+      - action
+      - createdAt
+      - after
+    CommentHistoryPage:
+      type: object
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/CommentHistoryEntry'
+        totalItems:
+          type: integer
+          format: int64
+          minimum: 0
+        page:
+          type: integer
+          format: int64
+          minimum: 1
+        pageSize:
+          type: integer
+          format: int64
+          minimum: 1
+          maximum: 100
+      additionalProperties: false
+      required:
+      - data
+      - totalItems
+      - page
+      - pageSize
+    PinReceipt:
+      type: object
+      properties:
+        linkId:
+          type: string
+          format: uuid
+        fileId:
+          type: string
+          format: uuid
+        versionId:
+          type: string
+          format: uuid
+        size:
+          type: integer
+          format: int64
+          minimum: 5000
+          maximum: 5000000000
+        sha256:
+          type: string
+          pattern: ^[a-f0-9]{64}$
+        ready:
+          type: boolean
+        visibility:
+          type: string
+          enum:
+          - internal
+          - external
+        name:
+          type: string
+          minLength: 1
+          maxLength: 255
+      additionalProperties: false
+      required:
+      - linkId
+      - fileId
+      - versionId
+      - size
+      - sha256
+      - ready
+      - visibility
+      - name
+    VersionProtection:
+      type: object
+      properties:
+        protected:
+          type: boolean
+      additionalProperties: false
+      required:
+      - protected
+    VersionBusinessAccessInput:
+      type: object
+      properties:
+        kind:
+          type: string
+          enum:
+          - employee
+          - administrator
+          - client
+          - partner
+        internalRead:
+          type: boolean
+      additionalProperties: false
+      required:
+      - kind
+      - internalRead
+    VersionBusinessAccess:
+      type: object
+      properties:
+        allowed:
+          type: boolean
+      additionalProperties: false
+      required:
+      - allowed
+    PinInput:
+      type: object
+      properties:
+        orderId:
+          type: string
+          format: uuid
+        stageId:
+          type: string
+          format: uuid
+          nullable: true
+      additionalProperties: false
+      required:
+      - orderId
   responses:
     Error400:
       description: Некорректный запрос

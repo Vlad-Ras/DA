@@ -1,5 +1,5 @@
 import { Button, InputField, Plus, SelectField, X } from "@da/ui";
-import type { Stage } from "./api";
+import type { ApprovalMode, Stage } from "./api";
 
 export type StageDraft = {
   localId: string;
@@ -9,6 +9,7 @@ export type StageDraft = {
   required: boolean;
   readiness: Stage["readiness"];
   dependencies: string[];
+  approvalMode?: ApprovalMode | null;
 };
 export function stageDrafts(stages: Stage[]): StageDraft[] {
   const keys = new Map(stages.map((s) => [s.position, s.id]));
@@ -19,6 +20,7 @@ export function stageDrafts(stages: Stage[]): StageDraft[] {
     externalStatus: s.externalStatus,
     required: s.required,
     readiness: s.readiness,
+    approvalMode: s.approvalMode,
     dependencies: s.dependsOnPositions
       .map((p) => keys.get(p))
       .filter((v): v is string => !!v),
@@ -75,6 +77,7 @@ export function stagePayload(stages: StageDraft[]) {
       position: i,
       required: s.required,
       readiness: s.readiness,
+      ...(s.approvalMode !== undefined ? { approvalMode: s.approvalMode } : {}),
       dependsOnPositions,
     };
   });
@@ -224,6 +227,23 @@ export function StageEditor({
               </label>
             ))}
           </fieldset>
+          <SelectField
+            id={`approval-${stage.localId}`}
+            label="Режим согласования"
+            value={stage.approvalMode ?? ""}
+            disabled={disabled}
+            onChange={(e) =>
+              patch(stage.localId, {
+                approvalMode: (e.target.value || null) as ApprovalMode | null,
+              })
+            }
+          >
+            <option value="">Не задано</option>
+            <option value="none">Не требуется</option>
+            <option value="employee">Сотрудник</option>
+            <option value="client">Клиент</option>
+            <option value="both">Сотрудник и клиент</option>
+          </SelectField>
         </div>
       ))}
       <div>

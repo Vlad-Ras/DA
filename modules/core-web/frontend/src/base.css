@@ -600,3 +600,15 @@ details summary {
     min-height: 44px;
   }
 }
+
+.material-card {
+  border: 1px solid var(--da-color-border);
+  border-radius: 12px;
+  padding: 16px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.comment-body {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}

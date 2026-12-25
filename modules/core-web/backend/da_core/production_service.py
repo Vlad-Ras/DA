@@ -9,8 +9,12 @@ from pydantic import BaseModel
 from sqlalchemy import delete, insert, select, update
 from sqlalchemy.ext.asyncio import AsyncConnection
 
+from da_core.document_service import FileStoragePort
 from da_core.errors import ApiFailure, etag_check, forbidden, not_found
+from da_core.file_storage import FileStorageClient
 from da_core.idempotency import reserve
+from da_core.material_models import document_links, order_comments
+from da_core.materials_readiness import conditions_ready
 from da_core.models import idempotency, outbox, versions, workflows
 from da_core.order_models import order_history, orders
 from da_core.order_service import (
@@ -32,6 +36,7 @@ from da_core.orders_domain import (
     validate_values,
 )
 from da_core.production_domain import (
+    ApprovalMode,
     ProductionGraph,
     StageSpec,
     WorkflowVersion,
@@ -54,6 +59,7 @@ class StageSnapshot(BaseModel):
     position: int
     required: bool
     readiness: list[str]
+    approval_mode: ApprovalMode | None = None
     dependencies: list[UUID]
     state: str
     assignee_id: UUID | None
@@ -169,7 +175,8 @@ async def load_stages_for_rows(
 
 
 class ProductionService:
-    def __init__(self, service: OrderService) -> None:
+    def __init__(self, service: OrderService, storage: FileStoragePort | None = None) -> None:
+        self.storage = storage or FileStorageClient()
         self.orders = service
         self.engine = service.engine
 
@@ -210,6 +217,27 @@ class ProductionService:
             old = await load_stages(conn, order_id)
             if any(s.state not in ("pending", "ready") or s.assignee_id for s in old):
                 raise conflict("Есть защищённые этапы")
+            ids_with_history = {s.id for s in old}
+            if ids_with_history:
+                protected = await conn.scalar(
+                    select(document_links.c.id)
+                    .where(
+                        document_links.c.order_id == order_id,
+                        document_links.c.stage_id.in_(ids_with_history),
+                        document_links.c.state != "cancelled",
+                    )
+                    .limit(1)
+                )
+                discussion = await conn.scalar(
+                    select(order_comments.c.id)
+                    .where(
+                        order_comments.c.order_id == order_id,
+                        order_comments.c.stage_id.in_(ids_with_history),
+                    )
+                    .limit(1)
+                )
+                if protected is not None or discussion is not None:
+                    raise conflict("Этапы имеют материалы или обсуждения")
             archived = await conn.scalar(
                 select(workflows.c.archived).where(workflows.c.id == workflow_id).with_for_update()
             )
@@ -243,6 +271,7 @@ class ProductionService:
                         position=stage.position,
                         required=stage.required,
                         readiness=list(stage.readiness),
+                        approval_mode=stage.approval_mode,
                         state="pending" if stage.dependencies else "ready",
                     )
                 )
@@ -406,18 +435,17 @@ class ProductionService:
                     raise invalid("Один вид срока")
                 changes = {"deadline_at": deadline_at, "deadline_date": deadline_date}
             else:
-                if action == "complete" and any(c != "manual" for c in stage.readiness):
-                    raise ApiFailure(
-                        503,
-                        "READINESS_UNAVAILABLE",
-                        "Проверка материалов или согласований недоступна",
+                material_ready = True
+                if action == "complete":
+                    material_ready = await conditions_ready(
+                        conn, order_id, stage_id, stage.readiness, stage.approval_mode, self.storage
                     )
                 state = stage_transition(
                     stage.state,
                     action,
                     accepted_owner=stage.accepted and stage.assignee_id == actor.id,
                     dependencies_ready=ready,
-                    conditions_ready=stage.readiness == ["manual"],
+                    conditions_ready=material_ready,
                     required=stage.required,
                     reason=reason,
                 )
@@ -762,6 +790,7 @@ class ProductionService:
                     position=s.position,
                     required=s.required,
                     readiness=tuple(s.readiness),
+                    approval_mode=s.approvalMode,
                     dependencies=tuple(
                         ids[d]
                         for d in (
@@ -773,6 +802,24 @@ class ProductionService:
                 )
                 for s in specs
             )
+            protected_stage_ids = set(
+                (
+                    await conn.scalars(
+                        select(document_links.c.stage_id)
+                        .where(
+                            document_links.c.order_id == order_id,
+                            document_links.c.stage_id.is_not(None),
+                            document_links.c.state != "cancelled",
+                        )
+                        .union(
+                            select(order_comments.c.stage_id).where(
+                                order_comments.c.order_id == order_id,
+                                order_comments.c.stage_id.is_not(None),
+                            )
+                        )
+                    )
+                ).all()
+            )
             changed: set[UUID] = set()
             for old_stage in old:
                 new = graph.by_id.get(old_stage.id)
@@ -782,14 +829,17 @@ class ProductionService:
                     "skipped",
                 )
                 if new is None:
-                    if protected:
-                        raise conflict("Нельзя исключать назначенный или начатый этап")
+                    if protected or old_stage.id in protected_stage_ids:
+                        raise conflict(
+                            "Нельзя исключать этап с назначением, материалами или обсуждениями"
+                        )
                     changed.add(old_stage.id)
                     continue
                 structural = (
                     set(new.dependencies) != set(old_stage.dependencies)
                     or new.required != old_stage.required
                     or list(new.readiness) != old_stage.readiness
+                    or new.approval_mode != old_stage.approval_mode
                 )
                 if structural:
                     if old_stage.state in ("completed", "in_progress", "skipped"):
@@ -819,6 +869,7 @@ class ProductionService:
                     "external_status": stage.external_status,
                     "required": stage.required,
                     "readiness": list(stage.readiness),
+                    "approval_mode": stage.approval_mode,
                     "retired_at": None,
                 }
                 if stage.id in by_id:

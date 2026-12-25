@@ -101,6 +101,7 @@ def test_m2_migration_compiles_postgresql_ddl() -> None:
     from sqlalchemy.dialects import postgresql
     from sqlalchemy.schema import CreateTable
 
+    from da_core.material_models import document_links
     from da_core.order_models import metadata
 
     migration = importlib.import_module("da_core.migrations.versions.0002_m2")
@@ -112,6 +113,7 @@ def test_m2_migration_compiles_postgresql_ddl() -> None:
     with Operations.context(context):
         migration.upgrade()
         importlib.import_module("da_core.migrations.versions.0003_m3").upgrade()
+        importlib.import_module("da_core.migrations.versions.0004_m5").upgrade()
     ddl = output.getvalue()
     assert "CREATE TABLE da_core.orders" in ddl
     assert "ALTER TABLE da_core.idempotency_keys" in ddl
@@ -122,6 +124,11 @@ def test_m2_migration_compiles_postgresql_ddl() -> None:
     assert "workflow_version_immutable" in ddl
     assert "stage_dependency_source" in ddl
     assert "order_version_fk" in ddl
+    assert "CREATE TABLE da_core.document_links" in ddl
+    assert "immutable_document_identity" in ddl
+    assert "approval_version_fk" in ddl
+    assert "CREATE TABLE da_core.notification_outbox" in ddl
+    assert document_links in metadata.sorted_tables
     for table in metadata.sorted_tables:
         str(CreateTable(table).compile(dialect=postgresql.dialect()))
 

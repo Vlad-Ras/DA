@@ -55,7 +55,12 @@ def auth_unavailable() -> ApiFailure:
 def dedicated_token(name: Literal["DA_A_TO_D_TOKEN", "DA_D_TO_A_TOKEN"]) -> str | None:
     token = os.getenv(name)
     other_name = "DA_D_TO_A_TOKEN" if name == "DA_A_TO_D_TOKEN" else "DA_A_TO_D_TOKEN"
-    if not token or token in (os.getenv("DA_INTERNAL_TOKEN"), os.getenv(other_name)):
+    if not token or token in (
+        os.getenv("DA_INTERNAL_TOKEN"),
+        os.getenv(other_name),
+        os.getenv("DA_A_TO_B_TOKEN"),
+        os.getenv("DA_B_TO_A_TOKEN"),
+    ):
         return None
     return token
 

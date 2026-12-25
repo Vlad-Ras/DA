@@ -41,6 +41,7 @@ import {
 import { OrderEditor } from "./order-editor";
 import { ProductionPanel } from "./production-panel";
 import { OrderLayout, type OrderSection } from "./order-layout";
+import { DiscussionPanel, MaterialsPanel } from "./material-panels";
 type Navigate = (page: string) => void;
 
 const defaults = {
@@ -750,19 +751,32 @@ export function OrderDetail({
         <HistoryPanel key={refresh} api={api} id={id} refresh={refresh} />
       ),
     });
-  sections.push({
-    id: "related",
-    name: "Материалы и обсуждения",
-    content: (
-      <Panel>
-        <h2>Материалы и обсуждения</h2>
-        <p className="muted">
-          Разделы материалов и обсуждений подключаются модулями B/A на следующем
-          этапе. Данные не подменяются.
-        </p>
-      </Panel>
-    ),
-  });
+  if (can(identity, "orders.documents.read"))
+    sections.push({
+      id: "materials",
+      name: "Материалы",
+      content: (
+        <MaterialsPanel
+          api={api}
+          identity={identity}
+          order={order}
+          onChanged={changed}
+        />
+      ),
+    });
+  if (can(identity, "comments.read"))
+    sections.push({
+      id: "discussions",
+      name: "Обсуждения",
+      content: (
+        <DiscussionPanel
+          api={api}
+          identity={identity}
+          order={order}
+          onChanged={changed}
+        />
+      ),
+    });
   return (
     <div className="stack">
       <header className="page-heading">

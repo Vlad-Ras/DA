@@ -48,6 +48,7 @@ async def draft_stages(conn: AsyncConnection, workflow_id: UUID) -> tuple[StageS
                     "required": row["required"],
                     "dependencies": dependencies,
                     "readiness": row["readiness"],
+                    "approval_mode": row["approval_mode"],
                 }
             )
         )

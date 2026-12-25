@@ -103,6 +103,12 @@ async def database_ready(engine: AsyncEngine | None) -> bool:
             await conn.execute(
                 text("SELECT source_id, target_id FROM da_core.order_relations LIMIT 1")
             )
+            await conn.execute(
+                text("SELECT id, state, file_id, version_id FROM da_core.document_links LIMIT 1")
+            )
+            await conn.execute(
+                text("SELECT id, audience, revision FROM da_core.order_comments LIMIT 1")
+            )
         return True
     except (SQLAlchemyError, OSError, TimeoutError):
         return False

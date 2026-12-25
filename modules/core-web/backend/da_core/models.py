@@ -45,6 +45,7 @@ stages = Table(
     Column("required", Boolean, nullable=False, server_default="true"),
     Column("dependencies", JSONB, nullable=True),
     Column("readiness", JSONB, nullable=False, server_default='["manual"]'),
+    Column("approval_mode", String(16), nullable=True),
     UniqueConstraint("workflow_id", "position", name="workflow_stage_position_unique"),
     CheckConstraint("position >= 0", name="stage_position_nonnegative"),
     CheckConstraint("length(btrim(name)) > 0", name="stage_name_nonempty"),

@@ -1663,3 +1663,505 @@ def test_patch_preserves_invisible_characteristics(local_db: dict[str, str]) -> 
             await engine.dispose()
 
     asyncio.run(scenario())
+
+
+def test_m5_discussion_visibility_history_and_draft_protection(local_db) -> None:
+    from datetime import UTC, datetime
+    from uuid import UUID
+    from zoneinfo import ZoneInfo
+
+    from sqlalchemy import func, select
+
+    from da_core.db import runtime_engine
+    from da_core.discussions import CommentDraft, DiscussionService
+    from da_core.errors import ApiFailure
+    from da_core.material_models import comment_history, notification_outbox
+    from da_core.materials_domain import DiscussionScope
+    from da_core.order_service import OrderService
+    from da_core.orders_domain import Actor, OrderDraft, VerifiedParty
+
+    employee = Actor(
+        uuid4(),
+        "employee",
+        frozenset(
+            {
+                "orders.read",
+                "orders.write",
+                "orders.internal.read",
+                "orders.delete",
+                "orders.participants.manage",
+                "comments.read",
+                "comments.write",
+                "comments.manage",
+            }
+        ),
+    )
+    client = Actor(uuid4(), "client", frozenset({"orders.read", "comments.read", "comments.write"}))
+    partner = Actor(uuid4(), "partner", client.permissions)
+    other_partner = Actor(uuid4(), "partner", client.permissions)
+    outsider = Actor(uuid4(), "client", client.permissions)
+
+    async def scenario() -> None:
+        engine = runtime_engine()
+        assert engine is not None
+        try:
+            orders = OrderService(engine, ZoneInfo("Europe/Moscow"))
+            discussion = DiscussionService(engine, lambda: datetime.now(UTC))
+            created = await orders.create(
+                employee,
+                "m5-discussion-create-00",
+                OrderDraft(title="M5 discussion"),
+                uuid4(),
+                verified_parties=[
+                    VerifiedParty(client.id, "client"),
+                    VerifiedParty(partner.id, "partner"),
+                    VerifiedParty(other_partner.id, "partner"),
+                ],
+            )
+            order_id = UUID(created.data["id"])
+            internal = await discussion.create(
+                employee,
+                order_id,
+                CommentDraft(scope=DiscussionScope(audience="internal"), text="internal-only"),
+                "m5-discussion-msg-001",
+                uuid4(),
+            )
+            draft = CommentDraft(scope=DiscussionScope(audience="client"), text="customer-visible")
+            visible = await discussion.create(
+                employee, order_id, draft, "m5-discussion-msg-002", uuid4()
+            )
+            replay = await discussion.create(
+                employee, order_id, draft, "m5-discussion-msg-002", uuid4()
+            )
+            assert replay == visible
+            for index, person in enumerate((partner, other_partner)):
+                await discussion.create(
+                    employee,
+                    order_id,
+                    CommentDraft(
+                        scope=DiscussionScope(audience="partner", partner_id=person.id),
+                        text=f"partner-only-{index}",
+                    ),
+                    f"m5-discussion-partner-{index}",
+                    uuid4(),
+                )
+            listing = await discussion.list_comments(client, order_id, 1, 100)
+            assert listing["totalItems"] == 1
+            assert listing["data"][0]["id"] == str(visible.id)
+            assert (await discussion.list_comments(employee, order_id, 1, 100))["totalItems"] == 4
+            for actor, expected in ((partner, 403), (outsider, 404)):
+                with pytest.raises(ApiFailure) as error:
+                    await discussion.list_comments(actor, order_id, 1, 100)
+                assert error.value.status == expected
+            with pytest.raises(ApiFailure) as error:
+                await discussion.mutate(
+                    employee,
+                    order_id,
+                    internal.id,
+                    "m5-discussion-edit-001",
+                    '"stale"',
+                    uuid4(),
+                    text="changed",
+                )
+            assert error.value.status == 412
+            edited = await discussion.mutate(
+                employee,
+                order_id,
+                internal.id,
+                "m5-discussion-edit-001",
+                internal.tag,
+                uuid4(),
+                text="changed",
+            )
+            await discussion.mutate(
+                employee,
+                order_id,
+                edited.id,
+                "m5-discussion-delete-01",
+                edited.tag,
+                uuid4(),
+                remove=True,
+            )
+            assert (await discussion.list_comments(employee, order_id, 1, 100))["totalItems"] == 3
+            history = await discussion.history(employee, order_id, internal.id, 1, 100)
+            assert history["totalItems"] == 3
+            async with engine.connect() as conn:
+                assert (
+                    await conn.scalar(
+                        select(func.count())
+                        .select_from(comment_history)
+                        .where(comment_history.c.comment_id == internal.id)
+                    )
+                    == 3
+                )
+                assert (
+                    await conn.scalar(
+                        select(func.count())
+                        .select_from(notification_outbox)
+                        .where(notification_outbox.c.order_id == order_id)
+                    )
+                    == 6
+                )
+            draft_order = await orders.create(
+                employee, "m5-protected-draft-01", OrderDraft(title="M5 protected draft"), uuid4()
+            )
+            draft_id = UUID(draft_order.data["id"])
+            await discussion.create(
+                employee,
+                draft_id,
+                CommentDraft(scope=DiscussionScope(audience="internal"), text="retain history"),
+                "m5-protected-comment",
+                uuid4(),
+            )
+            with pytest.raises(ApiFailure) as error:
+                await orders.lifecycle(
+                    employee,
+                    draft_id,
+                    "m5-protected-delete-1",
+                    draft_order.etag,
+                    uuid4(),
+                    remove=True,
+                )
+            assert error.value.status == 409
+        finally:
+            await engine.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_m5_pin_unknown_reconcile_revocation_and_version_approval(local_db) -> None:
+    from datetime import UTC, datetime
+    from uuid import UUID
+    from zoneinfo import ZoneInfo
+
+    from da_core.db import runtime_engine
+    from da_core.document_service import DocumentDraft, DocumentService, UnknownPinResult
+    from da_core.errors import ApiFailure
+    from da_core.materials_domain import DocumentIntent, DocumentVisibility, PinReceipt
+    from da_core.order_service import OrderService
+    from da_core.orders_domain import Actor, OrderDraft, VerifiedParty
+
+    employee = Actor(
+        uuid4(),
+        "employee",
+        frozenset(
+            {
+                "orders.read",
+                "orders.write",
+                "orders.internal.read",
+                "orders.participants.manage",
+                "orders.documents.read",
+                "orders.documents.manage",
+                "orders.documents.approve",
+            }
+        ),
+    )
+    client = Actor(
+        uuid4(),
+        "client",
+        frozenset(
+            {
+                "orders.read",
+                "orders.documents.read",
+                "orders.documents.approve",
+            }
+        ),
+    )
+    stranger = Actor(uuid4(), "employee", employee.permissions)
+    file_id, version1, version2 = uuid4(), uuid4(), uuid4()
+
+    class StorageFixture:
+        def __init__(self) -> None:
+            self.receipts: dict[UUID, PinReceipt] = {}
+            self.fail_after_pin = True
+            self.calls = 0
+
+        async def pin(self, intent: DocumentIntent, bearer: str) -> PinReceipt:
+            assert bearer == "fixture-only-session"
+            self.calls += 1
+            receipt = self.receipts.setdefault(
+                intent.id,
+                PinReceipt(
+                    link_id=intent.id,
+                    file_id=intent.file_id,
+                    version_id=intent.version_id,
+                    size=5000,
+                    sha256="a" * 64,
+                    ready=True,
+                    visibility="external",
+                    name="fixture.pdf",
+                ),
+            )
+            if self.fail_after_pin:
+                raise UnknownPinResult()
+            return receipt
+
+        async def lookup_pin(self, intent: DocumentIntent) -> PinReceipt | None:
+            return self.receipts.get(intent.id)
+
+    async def scenario() -> None:
+        engine = runtime_engine()
+        assert engine is not None
+        storage = StorageFixture()
+        current_identity = employee
+
+        async def refresh(bearer: str) -> Actor:
+            assert bearer == "fixture-only-session"
+            return current_identity
+
+        docs = DocumentService(engine, lambda: datetime.now(UTC), storage, refresh)
+        try:
+            orders = OrderService(engine, ZoneInfo("Europe/Moscow"))
+            created = await orders.create(
+                employee,
+                "m5-document-order-001",
+                OrderDraft(title="M5 storage fixtures"),
+                uuid4(),
+                verified_parties=[VerifiedParty(client.id, "client")],
+            )
+            order_id = UUID(created.data["id"])
+            original = DocumentDraft(
+                file_id=file_id,
+                version_id=version1,
+                category="working",
+                visibility=DocumentVisibility(audiences={"internal", "client"}),
+                required=True,
+                approval_mode="both",
+            )
+            pending = await docs.attach(
+                employee, order_id, original, "m5-document-pin-001", uuid4(), "fixture-only-session"
+            )
+            assert pending.intent.state == "pending"
+            assert pending.intent.sha256 is None
+            assert storage.calls == 1
+            assert await docs.version_protected(file_id, version1)
+            with pytest.raises(ApiFailure) as error:
+                await docs.approve(
+                    employee,
+                    order_id,
+                    pending.intent.id,
+                    version1,
+                    "approved",
+                    None,
+                    "m5-approve-pending-01",
+                    pending.tag,
+                    uuid4(),
+                )
+            assert error.value.status == 422
+            current_identity = Actor(employee.id, employee.kind, frozenset())
+            with pytest.raises(ApiFailure) as error:
+                await docs.reconcile(
+                    employee, order_id, pending.intent.id, uuid4(), "fixture-only-session"
+                )
+            assert error.value.status == 403
+            assert await docs.version_protected(file_id, version1)
+            current_identity = employee
+            active = await docs.reconcile(
+                employee, order_id, pending.intent.id, uuid4(), "fixture-only-session"
+            )
+            assert active.intent.state == "active"
+            assert active.intent.sha256 == "a" * 64
+            assert storage.calls == 1
+            replay = await docs.attach(
+                employee, order_id, original, "m5-document-pin-001", uuid4(), "fixture-only-session"
+            )
+            assert replay == active
+            assert storage.calls == 1
+            with pytest.raises(ApiFailure) as error:
+                await docs.satisfied(stranger, order_id, active.intent.id)
+            assert error.value.status == 404
+            assert not await docs.satisfied(client, order_id, active.intent.id)
+            staff_approval = await docs.approve(
+                employee,
+                order_id,
+                active.intent.id,
+                version1,
+                "approved",
+                None,
+                "m5-staff-approve-001",
+                active.tag,
+                uuid4(),
+            )
+            assert not await docs.satisfied(client, order_id, active.intent.id)
+            client_approval = await docs.approve(
+                client,
+                order_id,
+                active.intent.id,
+                version1,
+                "approved",
+                None,
+                "m5-client-approve-01",
+                staff_approval.tag,
+                uuid4(),
+            )
+            assert await docs.satisfied(client, order_id, client_approval.intent.id)
+            replacement = original.model_copy(
+                update={
+                    "version_id": version2,
+                    "replaces_id": active.intent.id,
+                    "replace_match": client_approval.tag,
+                }
+            )
+            storage.fail_after_pin = False
+            newer = await docs.attach(
+                employee,
+                order_id,
+                replacement,
+                "m5-document-replace-1",
+                uuid4(),
+                "fixture-only-session",
+            )
+            assert newer.intent.version_id == version2
+            assert newer.intent.state == "active"
+            assert not await docs.satisfied(client, order_id, newer.intent.id)
+            assert await docs.version_protected(file_id, version1)
+            assert await docs.version_protected(file_id, version2)
+            with pytest.raises(ApiFailure) as error:
+                await docs.approve(
+                    client,
+                    order_id,
+                    newer.intent.id,
+                    version1,
+                    "approved",
+                    None,
+                    "m5-wrong-version-001",
+                    newer.tag,
+                    uuid4(),
+                )
+            assert error.value.status == 409
+        finally:
+            await engine.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_m5_http_pin_receipt_scope_and_comments(local_db, monkeypatch, tmp_path) -> None:
+    owner = str(uuid4())
+    file_id, version_id = str(uuid4()), str(uuid4())
+    perms = [
+        "orders.read",
+        "orders.internal.read",
+        "orders.write",
+        "orders.documents.read",
+        "orders.documents.manage",
+        "orders.documents.approve",
+        "comments.read",
+        "comments.write",
+        "comments.manage",
+        "files.read",
+    ]
+    monkeypatch.setenv("DA_FILES_URL", "http://files:8080")
+    monkeypatch.setenv("DA_A_TO_B_TOKEN", "ci-scoped-ab")
+    monkeypatch.setenv("DA_B_TO_A_TOKEN", "ci-scoped-ba")
+
+    def d_response(request):
+        assert request.headers["Authorization"] == "Bearer fixture-m5"
+        if request.url.path == "/api/v1/auth/me":
+            return httpx.Response(
+                200,
+                json={
+                    "user": {
+                        "id": owner,
+                        "enabled": True,
+                        "kind": "employee",
+                        "login": "fixture",
+                        "displayName": "Fixture",
+                        "roleIds": [],
+                    },
+                    "permissions": perms,
+                },
+            )
+        assert request.url.path == "/internal/v1/auth/check"
+        assert json.loads(request.content)["action"] in perms
+        return httpx.Response(200, json={"allowed": True, "userId": owner})
+
+    receipts = {}
+
+    def b_response(request):
+        assert request.headers["X-Service-Token"] == "ci-scoped-ab"
+        link_id = request.url.path.split("/")[-1]
+        if request.method == "PUT":
+            assert request.headers["Authorization"] == "Bearer fixture-m5"
+            receipts[link_id] = {
+                "linkId": link_id,
+                "fileId": file_id,
+                "versionId": version_id,
+                "size": 5000,
+                "sha256": "a" * 64,
+                "ready": True,
+                "visibility": "external",
+                "name": "fixture.pdf",
+            }
+            # Response lost after durable pin.
+            raise httpx.ReadTimeout("fixture")
+        return httpx.Response(200, json=receipts[link_id])
+
+    app = create_app(
+        tmp_path,
+        auth_transport=httpx.MockTransport(d_response),
+        storage_transport=httpx.MockTransport(b_response),
+        run_outbox_worker=False,
+    )
+    headers = {"Authorization": "Bearer fixture-m5"}
+
+    def key():
+        return {**headers, "Idempotency-Key": str(uuid4())}
+
+    with TestClient(app) as client:
+        order = client.post("/api/v1/orders", json={"title": "M5 HTTP fixture"}, headers=key())
+        assert order.status_code == 201, order.text
+        oid = order.json()["id"]
+        root = f"/api/v1/orders/{oid}"
+        doc = client.post(
+            root + "/documents",
+            json={
+                "fileId": file_id,
+                "versionId": version_id,
+                "category": "working",
+                "audiences": ["internal"],
+                "approvalMode": "employee",
+            },
+            headers=key(),
+        )
+        assert doc.status_code == 202, doc.text
+        published = doc.json()
+        assert published["state"] == "pending" and published["name"] is None
+        link_id = published["id"]
+        protection = f"/internal/v1/files/{file_id}/versions/{version_id}/protection"
+        assert client.get(protection, headers={"X-Service-Token": "ci-shared"}).status_code == 403
+        assert client.get(protection, headers={"X-Service-Token": "ci-scoped-ba"}).json() == {
+            "protected": True
+        }
+        pinned = client.post(root + f"/documents/{link_id}/reconcile", headers=headers)
+        assert pinned.status_code == 200, pinned.text
+        assert pinned.json()["name"] == "fixture.pdf"
+        access = f"/internal/v1/orders/{oid}/files/{file_id}/versions/{version_id}/access/{owner}"
+        assert client.post(
+            access,
+            json={"kind": "employee", "internalRead": True},
+            headers={"X-Service-Token": "ci-scoped-ba"},
+        ).json() == {"allowed": True}
+        approval = client.post(
+            root + f"/documents/{link_id}/approvals",
+            json={"versionId": version_id, "decision": "approved"},
+            headers={**key(), "If-Match": pinned.headers["etag"]},
+        )
+        assert approval.status_code == 200, approval.text
+        assert client.get(root + f"/documents/{link_id}/approvals", headers=headers).json()[
+            "satisfied"
+        ]
+        comment = client.post(
+            root + "/comments",
+            json={
+                "text": "Fixture internal",
+                "visibility": "internal",
+                "attachmentLinkIds": [link_id],
+            },
+            headers=key(),
+        )
+        assert comment.status_code == 201, comment.text
+        assert comment.json()["attachmentLinkIds"] == [link_id]
+        assert client.get(root + "/comments", headers=headers).json()["totalItems"] == 1
+        # A never hosts B pin creation.
+        pin = f"/internal/v1/files/{file_id}/versions/{version_id}/pins/{link_id}"
+        assert client.put(pin, headers=headers).status_code in (404, 405)
