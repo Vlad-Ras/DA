@@ -245,3 +245,53 @@ async def emit_partner_overdue(
         event_id=uuid5(NAMESPACE_URL, f"{event_id}:staff"),
     )
     return event_id
+
+
+async def emit_order_overdue(
+    conn: AsyncConnection, order_id: UUID, now: datetime, timezone: ZoneInfo
+) -> UUID | None:
+    order = (
+        (
+            await conn.execute(
+                select(orders)
+                .where(
+                    orders.c.id == order_id,
+                    orders.c.archived_at.is_(None),
+                    orders.c.deleted_at.is_(None),
+                    orders.c.state.not_in(("completed", "delivered", "cancelled")),
+                )
+                .with_for_update(skip_locked=True)
+            )
+        )
+        .mappings()
+        .one_or_none()
+    )
+    if order is None or not deadline_overdue(
+        now, timezone, order["deadline_at"], order["deadline_date"]
+    ):
+        return None
+    due = (
+        order["deadline_at"].isoformat()
+        if order["deadline_at"]
+        else order["deadline_date"].isoformat()
+    )
+    event_id = uuid5(NAMESPACE_URL, f"da:order-overdue:{order_id}:{due}")
+    actor_id = uuid5(NAMESPACE_URL, "da:system:deadline-monitor")
+    for audience in ("internal", "client"):
+        # Capture per recipient so a newly assigned responsible person also
+        # receives a deadline notice on the next scan. Retries never duplicate.
+        for recipient in sorted(await recipients(conn, order_id, audience)):
+            await enqueue(
+                conn,
+                order_id=order_id,
+                object_id=order_id,
+                actor_id=actor_id,
+                kind="order.overdue",
+                audience=audience,
+                partner_id=None,
+                occurred_at=now,
+                correlation_id=event_id,
+                event_id=uuid5(NAMESPACE_URL, f"{event_id}:{audience}:{recipient}"),
+                targets={recipient},
+            )
+    return event_id

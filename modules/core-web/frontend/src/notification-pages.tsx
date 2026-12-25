@@ -22,6 +22,9 @@ type Notification = {
   read: boolean;
 };
 const labels: Record<string, string> = {
+  "order.assignment.update": "Изменены ответственные за заказ",
+  "order.deadline.update": "Изменён срок заказа",
+  "order.overdue": "Срок заказа истёк",
   "comment.create": "Новое сообщение",
   "comment.edit": "Сообщение изменено",
   "comment.delete": "Сообщение удалено",

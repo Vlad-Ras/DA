@@ -35,6 +35,7 @@ from da_core.idempotency import Reservation, reserve
 from da_core.inquiry_models import inquiries
 from da_core.material_models import document_links, order_comments
 from da_core.models import idempotency, outbox
+from da_core.notification_events import enqueue
 from da_core.order_models import (
     number_policy,
     number_policy_history,
@@ -346,6 +347,41 @@ async def remember(
             correlation_id=correlation_id,
         )
     )
+    # Same transaction as order, history, and idempotency. Only current
+    # authorized recipients are captured, and removed parties cannot read.
+    if action in ("order.create", "order.copy", "order.update", "order.participants.replace"):
+        employees = {p.user_id for p in result.parties if p.kind == "employee"}
+        former = (
+            {p.user_id for p in previous.parties if p.kind == "employee"} if previous else set()
+        )
+        if employees != former:
+            await enqueue(
+                conn,
+                order_id=result.id,
+                object_id=result.id,
+                actor_id=actor.id,
+                kind="order.assignment.update",
+                audience="internal",
+                partner_id=None,
+                occurred_at=now,
+                correlation_id=correlation_id,
+            )
+        if previous is not None and (result.deadline_at, result.deadline_date) != (
+            previous.deadline_at,
+            previous.deadline_date,
+        ):
+            for audience in ("internal", "client"):
+                await enqueue(
+                    conn,
+                    order_id=result.id,
+                    object_id=result.id,
+                    actor_id=actor.id,
+                    kind="order.deadline.update",
+                    audience=audience,
+                    partner_id=None,
+                    occurred_at=now,
+                    correlation_id=correlation_id,
+                )
     await conn.execute(
         insert(idempotency).values(
             actor_id=actor.id,
