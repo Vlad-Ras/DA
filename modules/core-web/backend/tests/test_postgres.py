@@ -955,8 +955,8 @@ def test_m2_real_http_cycle_and_verified_membership(
         assert (
             client.get(
                 "/api/v1/orders", params={"stageId": str(uuid4())}, headers=headers()
-            ).status_code
-            == 503
+            ).json()["totalItems"]
+            == 0
         )
         current_field = created.json()["characteristics"][0]["definition"]
         current_field.pop("templateDefinitionId", None)
@@ -1197,6 +1197,405 @@ def test_outbox_retry_same_event_and_exact_receipt(local_db: dict[str, str]) -> 
             await engine.dispose()
 
     asyncio.run(scenario())
+
+
+def test_m3_published_version_is_immutable_and_idempotent(local_db: dict[str, str]) -> None:
+    from uuid import UUID
+
+    from sqlalchemy import update
+    from sqlalchemy.exc import DBAPIError
+
+    from da_core.db import runtime_engine
+    from da_core.orders_domain import Actor, FieldDefinition
+    from da_core.production_versions import get_version, publish_version, versions
+    from da_core.template_fields import replace_template_fields
+    from da_core.workflows import WorkflowInput, create_workflow
+
+    async def scenario() -> None:
+        engine = runtime_engine()
+        assert engine is not None
+        actor = Actor(UUID(ACTOR), "employee", frozenset(PERMISSIONS))
+        try:
+            draft, tag = await create_workflow(
+                engine, actor.id, uuid4().hex, WorkflowInput.model_validate(PAYLOAD), uuid4()
+            )
+            version_key = uuid4().hex
+            first = await publish_version(engine, actor, draft.id, version_key, tag, uuid4())
+            assert first.version == 1
+            assert (
+                await publish_version(engine, actor, draft.id, version_key, tag, uuid4()) == first
+            )
+            definitions = await replace_template_fields(
+                engine,
+                actor,
+                draft.id,
+                uuid4().hex,
+                first.tag,
+                [FieldDefinition(name="Тираж", kind="integer")],
+                uuid4(),
+            )
+            second = await publish_version(
+                engine, actor, draft.id, uuid4().hex, definitions.tag, uuid4()
+            )
+            assert second.version == 2 and len(second.field_definitions) == 1
+            assert await get_version(engine, actor, draft.id, first.id) == first
+            assert not first.field_definitions
+            with pytest.raises(DBAPIError):
+                async with engine.begin() as conn:
+                    await conn.execute(
+                        update(versions).where(versions.c.id == first.id).values(version=99)
+                    )
+        finally:
+            await engine.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_m3_parallel_claim_rework_delivery_correction_and_revoke(local_db: dict[str, str]) -> None:
+    from datetime import date
+    from uuid import UUID
+    from zoneinfo import ZoneInfo
+
+    from da_core.db import runtime_engine
+    from da_core.errors import ApiFailure
+    from da_core.order_service import OrderService
+    from da_core.orders_domain import Actor, OrderDraft, OrderPatch, VerifiedParty
+    from da_core.production_service import ProductionService, StageMutation
+    from da_core.production_versions import publish_version
+    from da_core.workflows import WorkflowInput, create_workflow
+
+    async def scenario() -> None:
+        engine = runtime_engine()
+        assert engine is not None
+        perms = frozenset(
+            {
+                "workflows.read",
+                "workflows.write",
+                "orders.read",
+                "orders.internal.read",
+                "orders.write",
+                "orders.history.read",
+                "orders.stages.manage",
+                "orders.stages.execute",
+                "orders.stages.assign",
+                "orders.lifecycle.manage",
+                "orders.defect.manage",
+                "orders.participants.manage",
+                "orders.delete",
+            }
+        )
+        owner = Actor(uuid4(), "employee", perms)
+        second = Actor(uuid4(), "employee", perms)
+        stranger = Actor(uuid4(), "administrator", perms)
+        orders_service = OrderService(engine, ZoneInfo("Europe/Moscow"))
+        production = ProductionService(orders_service)
+
+        def key() -> str:
+            return uuid4().hex
+
+        try:
+            draft, tag = await create_workflow(
+                engine,
+                owner.id,
+                key(),
+                WorkflowInput.model_validate(
+                    {
+                        "name": "Граф",
+                        "stages": [
+                            {
+                                "name": "Первый",
+                                "position": 0,
+                                "externalStatus": "Печать",
+                                "dependsOnPositions": [],
+                            },
+                            {
+                                "name": "Независимый",
+                                "position": 1,
+                                "externalStatus": "В работе",
+                                "dependsOnPositions": [],
+                            },
+                            {
+                                "name": "Зависимый",
+                                "position": 2,
+                                "externalStatus": "В работе",
+                                "dependsOnPositions": [0],
+                            },
+                        ],
+                    }
+                ),
+                uuid4(),
+            )
+            version = await publish_version(engine, owner, draft.id, key(), tag, uuid4())
+            order = await orders_service.create(
+                owner,
+                key(),
+                OrderDraft(title="M3 graph"),
+                uuid4(),
+                verified_parties=[VerifiedParty(second.id, "employee")],
+            )
+            oid = UUID(order.data["id"])
+            applied = await production.apply_version(
+                owner, oid, draft.id, version.id, key(), order.etag, uuid4()
+            )
+            stages, _, _, etag = await production.list_stages(owner, oid, 1, 20)
+            a, b, c = stages
+            assert [s.state for s in stages] == ["ready", "ready", "pending"]
+            assert applied.etag == etag
+            with pytest.raises(ApiFailure) as unauthorized:
+                await production.list_stages(stranger, oid, 1, 20)
+            assert unauthorized.value.status == 404
+            active = await production.order_command(owner, oid, "start", key(), etag, uuid4())
+            with pytest.raises(ApiFailure):
+                await production.stage_command(
+                    owner, oid, c.id, "claim", key(), active.etag, uuid4()
+                )
+            claim_keys = [key(), key()]
+            race = await asyncio.gather(
+                production.stage_command(
+                    owner, oid, a.id, "claim", claim_keys[0], active.etag, uuid4()
+                ),
+                production.stage_command(
+                    second, oid, a.id, "claim", claim_keys[1], active.etag, uuid4()
+                ),
+                return_exceptions=True,
+            )
+            wins = [r for r in race if isinstance(r, StageMutation)]
+            losers = [r for r in race if isinstance(r, ApiFailure)]
+            assert len(wins) == 1 and len(losers) == 1 and losers[0].status in (409, 412)
+            winner = owner if wins[0].stage.assignee_id == owner.id else second
+            other = second if winner == owner else owner
+            replay = await production.stage_command(
+                winner,
+                oid,
+                a.id,
+                "claim",
+                claim_keys[0 if winner == owner else 1],
+                active.etag,
+                uuid4(),
+            )
+            assert replay == wins[0] and replay.stage.accepted
+            with pytest.raises(ApiFailure):
+                await production.stage_command(
+                    other, oid, a.id, "claim", key(), replay.tag, uuid4()
+                )
+
+            async def finish(stage: UUID, actor: Actor, tag: str) -> str:
+                started = await production.stage_command(
+                    actor, oid, stage, "start", key(), tag, uuid4()
+                )
+                completed = await production.stage_command(
+                    actor, oid, stage, "complete", key(), started.tag, uuid4()
+                )
+                return completed.tag
+
+            tag = await finish(a.id, winner, replay.tag)
+            claimed = await production.stage_command(owner, oid, b.id, "claim", key(), tag, uuid4())
+            tag = await finish(b.id, owner, claimed.tag)
+            claimed = await production.stage_command(
+                second, oid, c.id, "claim", key(), tag, uuid4()
+            )
+            tag = await finish(c.id, second, claimed.tag)
+            changed = await production.stage_command(
+                owner, oid, a.id, "rework", key(), tag, uuid4(), reason="Брак"
+            )
+            stages, _, _, tag = await production.list_stages(owner, oid, 1, 20)
+            assert changed.tag == tag
+            assert [(s.state, s.needs_review) for s in stages] == [
+                ("ready", True),
+                ("completed", False),
+                ("pending", True),
+            ]
+            # Rework does not modify independent finished stage; re-accept and complete downstream.
+            accepted = await production.stage_command(
+                winner, oid, a.id, "accept", key(), tag, uuid4()
+            )
+            tag = await finish(a.id, winner, accepted.tag)
+            accepted = await production.stage_command(
+                second, oid, c.id, "accept", key(), tag, uuid4()
+            )
+            dated = await production.stage_command(
+                owner,
+                oid,
+                c.id,
+                "deadline.update",
+                key(),
+                accepted.tag,
+                uuid4(),
+                deadline_date=date(2035, 5, 21),
+            )
+            paused = await production.order_command(owner, oid, "pause", key(), dated.tag, uuid4())
+            resumed = await production.order_command(
+                owner, oid, "resume", key(), paused.etag, uuid4()
+            )
+            stages, _, _, tag = await production.list_stages(owner, oid, 1, 20)
+            assert stages[2].deadline_date == date(2035, 5, 21)
+            assert tag == resumed.etag
+            tag = await finish(c.id, second, tag)
+            complete = await production.order_command(owner, oid, "complete", key(), tag, uuid4())
+            delivered = await production.order_command(
+                owner, oid, "deliver", key(), complete.etag, uuid4()
+            )
+            corrected = await production.correction(
+                owner, oid, "Коррекция", "Брак", key(), delivered.etag, uuid4()
+            )
+            assert (
+                corrected.data["state"] == "draft"
+                and corrected.data["number"] != delivered.data["number"]
+            )
+            original = await orders_service.get(owner, oid)
+            assert original.data["state"] == "delivered"
+            reopened = await production.order_command(
+                owner,
+                oid,
+                "reopen",
+                key(),
+                original.etag,
+                uuid4(),
+                reason="Повторная обработка",
+                stage_id=a.id,
+            )
+            assert reopened.data["state"] == "active"
+            history = await orders_service.history(owner, oid, 1, 100)
+            assert "order.deliver" in [event["action"] for event in history["data"]]
+            assert any(
+                event.get("relatedOrderId") == corrected.data["id"] for event in history["data"]
+            )
+            revoked = await orders_service.patch(
+                owner,
+                oid,
+                key(),
+                reopened.etag,
+                OrderPatch(),
+                uuid4(),
+                verified_parties=[],
+                membership_only=True,
+            )
+            with pytest.raises(ApiFailure) as denied:
+                await production.stage_command(
+                    second, oid, c.id, "claim", key(), revoked.etag, uuid4()
+                )
+            assert denied.value.status == 404
+        finally:
+            await engine.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_m3_http_contract_and_legacy_no_bypass(
+    local_db: dict[str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import yaml
+    from test_contract import CONTRACT, validate_response
+
+    contract = yaml.safe_load(CONTRACT.read_text(encoding="utf-8"))
+    monkeypatch.setitem(
+        globals(),
+        "PERMISSIONS",
+        [
+            "workflows.read",
+            "workflows.write",
+            "orders.read",
+            "orders.internal.read",
+            "orders.write",
+            "orders.stages.manage",
+            "orders.stages.assign",
+            "orders.stages.execute",
+            "orders.lifecycle.manage",
+            "orders.defect.manage",
+            "orders.history.read",
+        ],
+    )
+
+    def headers(tag: str | None = None) -> dict[str, str]:
+        result = request_headers(uuid4().hex)
+        if tag:
+            result["If-Match"] = tag
+        return result
+
+    with TestClient(
+        create_app(tmp_path, run_outbox_worker=False, auth_transport=auth_transport())
+    ) as client:
+        draft = client.post("/api/v1/workflows", json=PAYLOAD, headers=headers())
+        assert draft.status_code == 201
+        validate_response(contract, "/api/v1/workflows", "post", 201, draft.json())
+        w = draft.headers["Location"]
+        edited = client.patch(w, json={"name": "Изменено"}, headers=headers(draft.headers["ETag"]))
+        assert edited.status_code == 200
+        publish = client.post(w + "/publish", headers=headers(edited.headers["ETag"]))
+        assert publish.status_code == 201
+        validate_response(contract, "/api/v1/workflows/{id}/publish", "post", 201, publish.json())
+        assert client.get(publish.headers["Location"], headers=headers()).json() == publish.json()
+        listing = client.get(w + "/versions", headers=headers())
+        assert listing.status_code == 200
+        validate_response(contract, "/api/v1/workflows/{id}/versions", "get", 200, listing.json())
+        created = client.post(
+            "/api/v1/orders", json={"title": "HTTP production"}, headers=headers()
+        )
+        assert created.status_code == 201
+        o = created.headers["Location"]
+        applied = client.put(
+            o + "/workflow",
+            json={"workflowId": draft.json()["id"], "versionId": publish.json()["id"]},
+            headers=headers(created.headers["ETag"]),
+        )
+        assert applied.status_code == 200
+        stage_list = client.get(o + "/stages", headers=headers())
+        assert stage_list.status_code == 200
+        validate_response(contract, "/api/v1/orders/{id}/stages", "get", 200, stage_list.json())
+        s = stage_list.json()["data"][0]["id"]
+        assert (
+            client.post(
+                o + "/stage", json={"stageId": s}, headers=headers(applied.headers["ETag"])
+            ).status_code
+            == 410
+        )
+        active = client.post(
+            o + "/transitions", json={"action": "start"}, headers=headers(applied.headers["ETag"])
+        )
+        assert active.status_code == 200
+        stage = o + "/stages/" + s
+        claimed = client.post(
+            stage + "/assignment/actions",
+            json={"action": "claim"},
+            headers=headers(active.headers["ETag"]),
+        )
+        assert claimed.status_code == 200
+        validate_response(
+            contract,
+            "/api/v1/orders/{id}/stages/{stageId}/assignment/actions",
+            "post",
+            200,
+            claimed.json(),
+        )
+        assert claimed.json()["accepted"]
+        assert (
+            client.post(
+                stage + "/transitions",
+                json={"action": "complete"},
+                headers=headers(claimed.headers["ETag"]),
+            ).status_code
+            == 409
+        )
+        running = client.post(
+            stage + "/transitions",
+            json={"action": "start"},
+            headers=headers(claimed.headers["ETag"]),
+        )
+        assert running.status_code == 200
+        ended = client.post(
+            stage + "/transitions",
+            json={"action": "complete"},
+            headers=headers(running.headers["ETag"]),
+        )
+        assert ended.status_code == 200
+        validate_response(
+            contract, "/api/v1/orders/{id}/stages/{stageId}/transitions", "post", 200, ended.json()
+        )
+        archived = client.post(w + "/archive", headers=headers(publish.headers["ETag"]))
+        assert archived.status_code == 200
+        assert client.get(publish.headers["Location"], headers=headers()).json() == publish.json()
+        history = client.get(o + "/history", headers=headers())
+        validate_response(contract, "/api/v1/orders/{id}/history", "get", 200, history.json())
 
 
 def test_patch_preserves_invisible_characteristics(local_db: dict[str, str]) -> None:

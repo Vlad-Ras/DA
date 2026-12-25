@@ -175,10 +175,12 @@ class AuthClient:
         self,
         actor: Actor,
         claimed: Sequence[tuple[UUID, PartyKind]],
+        *,
+        permission: str = "orders.participants.manage",
     ) -> list[VerifiedParty]:
         if not claimed:
             return []
-        actor.require("orders.participants.manage", internal=True)
+        actor.require(permission, internal=True)
         if len({uid for uid, _ in claimed}) != len(claimed):
             raise ApiFailure(422, "VALIDATION_ERROR", "Участник указан повторно")
         if sum(kind == "client" for _, kind in claimed) > 1:

@@ -88,6 +88,9 @@ orders = Table(
     Column("description", String(10000), nullable=False, server_default=""),
     Column("source", String(128), nullable=False, server_default=""),
     Column("state", String(24), nullable=False, server_default="draft"),
+    Column("workflow_id", UUID(as_uuid=True), nullable=True),
+    Column("workflow_version_id", UUID(as_uuid=True), nullable=True),
+    Column("blocked_at", DateTime(timezone=True), nullable=True),
     Column("created_by", UUID(as_uuid=True), nullable=False, index=True),
     Column("deadline_at", DateTime(timezone=True), nullable=True),
     Column("deadline_date", Date, nullable=True),
@@ -103,7 +106,18 @@ orders = Table(
     ),
     CheckConstraint("length(btrim(title)) > 0", name="order_title_nonempty"),
     CheckConstraint("revision >= 1", name="order_revision_positive"),
-    CheckConstraint("state = 'draft'", name="order_m2_draft_only"),
+    CheckConstraint(
+        "state IN ('draft','active','paused','completed','delivered','cancelled')",
+        name="order_state_valid",
+    ),
+    ForeignKeyConstraint(
+        ["workflow_id", "workflow_version_id"],
+        ["da_core.workflow_versions.workflow_id", "da_core.workflow_versions.id"],
+        name="order_version_fk",
+    ),
+    CheckConstraint(
+        "(workflow_id IS NULL) = (workflow_version_id IS NULL)", name="order_version_pair"
+    ),
     CheckConstraint("deadline_at IS NULL OR deadline_date IS NULL", name="order_deadline_one_kind"),
 )
 participants = Table(

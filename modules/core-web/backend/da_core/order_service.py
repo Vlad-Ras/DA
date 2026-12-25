@@ -64,6 +64,7 @@ from da_core.orders_domain import (
     validate_values,
     visible_field_values,
 )
+from da_core.production_models import order_relations, order_stages
 
 PartyClaims = Sequence[tuple[UUID, PartyKind]]
 PartyVerifier = Callable[[PartyClaims], Awaitable[Sequence[VerifiedParty]]]
@@ -102,6 +103,10 @@ class OrderSnapshot(BaseModel):
     description: str
     source: str
     state: str
+    workflow_id: UUID | None = None
+    workflow_version_id: UUID | None = None
+    blocked_at: datetime | None = None
+    current_stage_id: UUID | None = None
     created_by: UUID
     deadline_at: datetime | None
     deadline_date: date | None
@@ -158,18 +163,33 @@ def membership_projection(snapshot: OrderSnapshot) -> OrderResult:
     )
 
 
-def project(actor: Actor, snapshot: OrderSnapshot) -> OrderResult:
+def project(actor: Actor, snapshot: OrderSnapshot, timezone: ZoneInfo | None = None) -> OrderResult:
     # External and limited internal callers get only explicitly visible data.
     deadline = (
         snapshot.deadline_at.isoformat().replace("+00:00", "Z") if snapshot.deadline_at else None
     )
+    today = datetime.now(UTC)
+    overdue = (
+        today > snapshot.deadline_at
+        if snapshot.deadline_at is not None
+        else snapshot.deadline_date is not None
+        and today.astimezone(timezone or ZoneInfo("Europe/Moscow")).date() > snapshot.deadline_date
+    ) and snapshot.state not in ("completed", "delivered", "cancelled")
+    public_status = {
+        "draft": "Черновик",
+        "active": "В работе",
+        "paused": "Приостановлен",
+        "completed": "Готов",
+        "delivered": "Выдан",
+        "cancelled": "Отменён",
+    }[snapshot.state]
     data: dict[str, Any] = {
         "id": str(snapshot.id),
         "number": snapshot.number,
         "title": snapshot.title,
         "deadline": deadline,
         "deadlineDate": (snapshot.deadline_date.isoformat() if snapshot.deadline_date else None),
-        "externalStatus": "Черновик",
+        "externalStatus": public_status,
         "characteristics": visible_field_values(actor, snapshot.definitions, snapshot.values),
     }
     if actor.full_view:
@@ -184,9 +204,15 @@ def project(actor: Actor, snapshot: OrderSnapshot) -> OrderResult:
                 ),
                 "partnerIds": [str(p.user_id) for p in snapshot.parties if p.kind == "partner"],
                 "assigneeIds": [str(p.user_id) for p in snapshot.parties if p.kind == "employee"],
-                "workflowId": None,
-                "workflowVersionId": None,
-                "currentStageId": None,
+                "workflowId": str(snapshot.workflow_id) if snapshot.workflow_id else None,
+                "workflowVersionId": str(snapshot.workflow_version_id)
+                if snapshot.workflow_version_id
+                else None,
+                "currentStageId": str(snapshot.current_stage_id)
+                if snapshot.current_stage_id
+                else None,
+                "blocked": snapshot.blocked_at is not None,
+                "overdue": overdue,
                 "createdAt": snapshot.created_at.isoformat().replace("+00:00", "Z"),
                 "updatedAt": snapshot.updated_at.isoformat().replace("+00:00", "Z"),
             }
@@ -223,10 +249,24 @@ async def load_snapshots(
         definitions[row["order_id"]].append(FieldDefinition.model_validate(row["definition"]))
         if row["value"] is not None:
             values[row["order_id"]][row["id"]] = row["value"]
+    active_stages: dict[UUID, list[UUID]] = defaultdict(list)
+    for row in (
+        await conn.execute(
+            select(order_stages.c.order_id, order_stages.c.id).where(
+                order_stages.c.order_id.in_(ids),
+                order_stages.c.retired_at.is_(None),
+                order_stages.c.state == "in_progress",
+            )
+        )
+    ).mappings():
+        active_stages[row["order_id"]].append(row["id"])
     return [
         OrderSnapshot.model_validate(
             {
                 **row,
+                "current_stage_id": active_stages[row["id"]][0]
+                if len(active_stages[row["id"]]) == 1
+                else None,
                 "parties": memberships[row["id"]],
                 "definitions": definitions[row["id"]],
                 "values": values[row["id"]],
@@ -252,6 +292,14 @@ async def find(
     row = (await conn.execute(query)).mappings().one_or_none()
     if row is None:
         raise not_found()
+    if lock:
+        # Membership may have been replaced while this request waited for the order lock.
+        # Read it again after acquisition, in a fresh READ COMMITTED statement.
+        checked = await conn.scalar(
+            select(orders.c.id).where(orders.c.id == order_id, scope(actor))
+        )
+        if checked is None:
+            raise not_found()
     return row
 
 
@@ -264,6 +312,8 @@ async def remember(
     action: str,
     now: datetime,
     correlation_id: UUID,
+    *,
+    history_details: dict[str, Any] | None = None,
 ) -> None:
     snapshot = result.model_dump(mode="json")
     await conn.execute(
@@ -275,7 +325,7 @@ async def remember(
             occurred_at=now,
             correlation_id=correlation_id,
             before=(previous.model_dump(mode="json") if previous else None),
-            after=snapshot,
+            after={**snapshot, **(history_details or {})},
         )
     )
     await conn.execute(
@@ -405,6 +455,52 @@ async def write_fields(
                 for i, d in enumerate(definitions)
             ],
         )
+
+
+def history_details(before: Any, after: Any) -> dict[str, Any]:
+    """Only business metadata; never expose raw field snapshots to history clients."""
+    result: dict[str, Any] = {}
+    if not isinstance(after, dict):
+        return result
+    for field in ("reason", "stageId", "relatedOrderId"):
+        if after.get(field) is not None:
+            result[field] = after[field]
+    keys = {
+        "state": "state",
+        "deadline_at": "deadline",
+        "deadline_date": "deadlineDate",
+        "blocked_at": "blockedAt",
+        "assignee_id": "assigneeId",
+        "accepted": "accepted",
+    }
+
+    def changed(source: dict[str, Any], target: dict[str, Any]) -> dict[str, Any]:
+        return {
+            name: {"before": source.get(key), "after": target.get(key)}
+            for key, name in keys.items()
+            if key in source and key in target and source[key] != target[key]
+        }
+
+    if isinstance(before, dict):
+        fields = changed(before, after)
+        if fields:
+            result["changes"] = fields
+    stage_before = before if isinstance(before, list) else after.get("previousStages", [])
+    stage_after = after.get("after", after.get("newStages", after.get("stages", [])))
+    if isinstance(stage_before, list) and isinstance(stage_after, list):
+        previous = {s["id"]: s for s in stage_before if isinstance(s, dict) and "id" in s}
+        changes = []
+        for stage in stage_after:
+            if not isinstance(stage, dict) or "id" not in stage:
+                continue
+            fields = changed(previous.get(stage["id"], {}), stage)
+            if fields:
+                changes.append(
+                    {"stageId": stage["id"], "stageName": stage["name"], "changes": fields}
+                )
+        if changes:
+            result["stageChanges"] = changes
+    return result
 
 
 class OrderService:
@@ -596,12 +692,12 @@ class OrderService:
             )
             if mutation.prior is not None:
                 await find(conn, actor, mutation.prior.id)
-                return project(actor, mutation.prior)
+                return project(actor, mutation.prior, self.timezone)
             parties = await resolve_parties(actor, claimed_parties, verified_parties, verifier)
             now = self.clock()
             result = await self._create(conn, actor, draft, definitions, checked, parties, now)
             await remember(conn, actor, mutation, result, None, "order.create", now, correlation_id)
-        return project(actor, result)
+        return project(actor, result, self.timezone)
 
     async def membership_for_trusted_service(
         self,
@@ -652,13 +748,24 @@ class OrderService:
             async with conn.begin():
                 row = await find(conn, actor, order_id)
                 snapshot = (await load_snapshots(conn, [row]))[0]
-        return project(actor, snapshot)
+        return project(actor, snapshot, self.timezone)
 
     async def list(self, actor: Actor, query: OrderSearch) -> dict[str, Any]:
         query.authorize_filters(actor)
-        if query.stage_id is not None:
-            raise ApiFailure(503, "PRODUCTION_UNAVAILABLE", "Этапы производства пока недоступны")
         conditions = [orders.c.deleted_at.is_(None), scope(actor)]
+        if query.stage_id is not None:
+            conditions.append(
+                exists(
+                    select(order_stages.c.id).where(
+                        order_stages.c.order_id == orders.c.id,
+                        order_stages.c.retired_at.is_(None),
+                        or_(
+                            order_stages.c.id == query.stage_id,
+                            order_stages.c.template_stage_id == query.stage_id,
+                        ),
+                    )
+                )
+            )
         if query.archived is not None:
             conditions.append(
                 orders.c.archived_at.is_not(None)
@@ -723,7 +830,7 @@ class OrderService:
                 )
                 snapshots = await load_snapshots(conn, rows)
         return {
-            "data": [project(actor, s).data for s in snapshots],
+            "data": [project(actor, s, self.timezone).data for s in snapshots],
             "totalItems": count,
             "page": query.page,
             "pageSize": query.page_size,
@@ -759,6 +866,8 @@ class OrderService:
                                 order_history.c.action,
                                 order_history.c.occurred_at,
                                 order_history.c.correlation_id,
+                                order_history.c.after,
+                                order_history.c.before,
                             )
                             .where(order_history.c.order_id == order_id)
                             .order_by(
@@ -780,6 +889,7 @@ class OrderService:
                     "action": row["action"],
                     "createdAt": row["occurred_at"].isoformat().replace("+00:00", "Z"),
                     "correlationId": str(row["correlation_id"]),
+                    **history_details(row["before"], row["after"]),
                 }
                 for row in rows
             ],
@@ -853,12 +963,16 @@ class OrderService:
                 return (
                     membership_projection(mutation.prior)
                     if membership_only
-                    else project(actor, mutation.prior)
+                    else project(actor, mutation.prior, self.timezone)
                 )
             previous = (await load_snapshots(conn, [row]))[0]
             etag_check(if_match, previous.tag)
-            if previous.archived_at is not None:
-                raise ApiFailure(409, "ORDER_ARCHIVED", "Архивный заказ нельзя редактировать")
+            if previous.archived_at is not None or previous.blocked_at is not None:
+                raise ApiFailure(
+                    409,
+                    "ORDER_PROTECTED",
+                    "Архивный или заблокированный заказ нельзя редактировать",
+                )
             validate_deadline(
                 changes.get("deadline_at", previous.deadline_at),
                 changes.get("deadline_date", previous.deadline_date),
@@ -867,6 +981,22 @@ class OrderService:
                 selected = merge_visible_definitions(
                     actor, previous.definitions, definitions, values, explicit_field_ids
                 )
+                locked_definitions = {
+                    d.id: d for d in previous.definitions if d.template_definition_id is not None
+                }
+                if not set(locked_definitions) <= {d.id for d in selected}:
+                    raise invalid("Нельзя удалять определения применённого шаблона")
+                for i, current in enumerate(selected):
+                    original = locked_definitions.get(current.id)
+                    if original is not None:
+                        if (
+                            current.model_copy(
+                                update={"template_definition_id": original.template_definition_id}
+                            )
+                            != original
+                        ):
+                            raise invalid("Нельзя менять определения применённого шаблона")
+                        selected[i] = original
                 retained: dict[UUID, object] = {
                     k: v for k, v in previous.values.items() if k in {d.id for d in selected}
                 }
@@ -877,11 +1007,15 @@ class OrderService:
                         validate_values(
                             hidden,
                             {d.id: retained[d.id] for d in hidden if d.id in retained},
-                            require_required=confirm_required,
+                            require_required=confirm_required or previous.state != "draft",
                         )
                     except ApiFailure:
                         raise invalid("Скрытые характеристики не готовы к подтверждению") from None
-                checked = validate_values(selected, retained, require_required=confirm_required)
+                checked = validate_values(
+                    selected,
+                    retained,
+                    require_required=confirm_required or previous.state != "draft",
+                )
                 await write_fields(conn, order_id, selected, checked)
             if replacing_parties:
                 checked_members = await resolve_parties(
@@ -915,7 +1049,11 @@ class OrderService:
                 now,
                 correlation_id,
             )
-        return membership_projection(result) if membership_only else project(actor, result)
+        return (
+            membership_projection(result)
+            if membership_only
+            else project(actor, result, self.timezone)
+        )
 
     async def participants(self, actor: Actor, order_id: UUID) -> OrderResult:
         actor.require("orders.participants.manage", internal=True)
@@ -958,7 +1096,7 @@ class OrderService:
             row = await find(conn, actor, source_id, lock=True)
             if mutation.prior is not None:
                 await find(conn, actor, mutation.prior.id)
-                return project(actor, mutation.prior)
+                return project(actor, mutation.prior, self.timezone)
             source = (await load_snapshots(conn, [row]))[0]
             if "participants" in selection.fields and verifier is not None:
                 parties = await resolve_parties(
@@ -988,7 +1126,7 @@ class OrderService:
             now = self.clock()
             result = await self._create(conn, actor, draft, definitions, values, parties, now)
             await remember(conn, actor, mutation, result, None, "order.copy", now, correlation_id)
-        return project(actor, result)
+        return project(actor, result, self.timezone)
 
     async def lifecycle(
         self,
@@ -1013,7 +1151,7 @@ class OrderService:
             )
             row = await find(conn, actor, order_id, include_deleted=remove, lock=True)
             if mutation.prior is not None:
-                return None if remove else project(actor, mutation.prior)
+                return None if remove else project(actor, mutation.prior, self.timezone)
             previous = (await load_snapshots(conn, [row]))[0]
             if previous.deleted_at is not None:
                 raise not_found()
@@ -1022,7 +1160,30 @@ class OrderService:
                 # M2 owns only draft orders with membership/fields. M3/M5 must
                 # extend this guard before enabling stage relations or logical
                 # document links. Tombstones never erase physical data.
-                if previous.state != "draft" or previous.parties:
+                has_relation = await conn.scalar(
+                    select(
+                        exists(
+                            select(order_relations.c.source_id).where(
+                                or_(
+                                    order_relations.c.source_id == order_id,
+                                    order_relations.c.target_id == order_id,
+                                )
+                            )
+                        )
+                    )
+                )
+                has_stage = await conn.scalar(
+                    select(
+                        exists(select(order_stages.c.id).where(order_stages.c.order_id == order_id))
+                    )
+                )
+                if (
+                    previous.state != "draft"
+                    or previous.parties
+                    or previous.workflow_id
+                    or has_relation
+                    or has_stage
+                ):
                     raise ApiFailure(409, "ORDER_PROTECTED", "Заказ имеет защищённые связи")
             elif previous.archived_at is not None:
                 raise ApiFailure(409, "ORDER_ARCHIVED", "Заказ уже в архиве")
@@ -1054,4 +1215,4 @@ class OrderService:
                 now,
                 correlation_id,
             )
-        return None if remove else project(actor, result)
+        return None if remove else project(actor, result, self.timezone)
