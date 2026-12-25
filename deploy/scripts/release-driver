@@ -41,13 +41,11 @@ backup_db() {
   printf '%s\n' "$backup"
 }
 migrate() {
-  local database="$1" module tag
+  local database="$1" module
+  # The private database container holds the bootstrap passwords; no app receives them.
+  db psql -X -q -v ON_ERROR_STOP=1 -U da -d "$database" < "$release/deploy/scripts/db-roles.sql"
   for module in "${modules[@]}"; do
-    tag=$(module_tag "$module")
-    docker run --rm --network da_default --cpus=1 --memory=2560m --memory-swap=2560m \
-      --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges \
-      --env-file "$DA_SECRETS" -e DA_DB_HOST=db -e DA_DB_PORT=5432 -e DA_DB_USER=da \
-      -e "DA_DB_NAME=$database" --entrypoint /da/migrate "da/$module:$tag" apply
+    dc --profile "$module" run --rm --no-deps -T -e "DA_DB_NAME=$database" "$module-migrate" apply
   done
 }
 module_tag() {
@@ -114,7 +112,7 @@ prepare() {
   db createdb -U da "$preview"
   # This is a throwaway migration check inside the same DA PostgreSQL instance,
   # not a second demo website. Nothing touches real files or other services.
-  if ! db pg_restore --exit-on-error --no-owner --no-acl -U da -d "$preview" < "$backup" ||
+  if ! db pg_restore --exit-on-error -U da -d "$preview" < "$backup" ||
      ! migrate "$preview"; then
     db dropdb --if-exists -U da "$preview" || true
     echo 'Migration rehearsal failed; previous release remains active'; return 1
