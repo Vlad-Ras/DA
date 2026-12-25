@@ -65,3 +65,4 @@ fixed=$(commit fixed)
 [[ "$(cat "$DA_STATE/current")" == "$fixed" ]]
 echo "PASS: no modules, partial module publish, same SHA, failed prepare, rollback, interrupted activation recovery, retry on new SHA"
 "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/test-build-context.sh"
+"$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/test-gateway-image.sh"

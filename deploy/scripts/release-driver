@@ -17,6 +17,18 @@ module_source_hash() {
   git -C "$repo" ls-tree "$commit" -- "modules/$module" contracts shared design packages deploy/scripts/release-driver |
     sha256sum | cut -d' ' -f1
 }
+# Compose resolves the private environment and returns only the gateway image.
+# A digest is immutable: an exact local match needs no remote registry access.
+ensure_gateway_image() {
+  local image
+  image=$(dc config --images gateway) || return 1
+  [[ "$image" =~ ^[^[:space:]@]+@sha256:[0-9a-f]{64}$ ]] ||
+    { echo 'Gateway image must use a pinned sha256 digest' >&2; return 1; }
+  if docker image inspect "$image" >/dev/null 2>&1; then return 0; fi
+  dc pull gateway || return 1
+  docker image inspect "$image" >/dev/null 2>&1 ||
+    { echo 'Pulled gateway digest is unavailable locally' >&2; return 1; }
+}
 # Pure helpers can be exercised offline without any server preflight or actions.
 if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then return 0; fi
 set -Eeuo pipefail
@@ -133,7 +145,7 @@ prepare() {
   builder
   make_tags
   dc config --quiet
-  dc pull gateway
+  ensure_gateway_image
   # Never recreate the persistent DB during app deployment.
   dc up -d --wait --wait-timeout 120 --no-recreate db
   local backup preview
@@ -158,11 +170,12 @@ activate() {
   start_apps
 }
 start_apps() {
+  ensure_gateway_image || return 1
   # On rollback to an older partial release, stop only newly introduced DA services.
   for module in "${inactive[@]}"; do dc --profile "$module" stop "$module"; done
   dc up -d --no-build --pull never --no-deps --wait --wait-timeout 180 "${modules[@]}"
   # The gateway resolves active services dynamically; no host nginx reload.
-  dc up -d --no-build --no-deps gateway
+  dc up -d --no-build --pull never --no-deps gateway
 }
 health() {
   local module id state tag
