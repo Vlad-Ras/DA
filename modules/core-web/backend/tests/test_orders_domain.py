@@ -103,6 +103,7 @@ def test_m2_migration_compiles_postgresql_ddl() -> None:
 
     from da_core.material_models import document_links
     from da_core.order_models import metadata
+    from da_core.partner_models import partner_tasks
     from da_core.workspace_models import notification_inbox
 
     migration = importlib.import_module("da_core.migrations.versions.0002_m2")
@@ -116,6 +117,7 @@ def test_m2_migration_compiles_postgresql_ddl() -> None:
         importlib.import_module("da_core.migrations.versions.0003_m3").upgrade()
         importlib.import_module("da_core.migrations.versions.0004_m5").upgrade()
         importlib.import_module("da_core.migrations.versions.0005_m6").upgrade()
+        importlib.import_module("da_core.migrations.versions.0006_partner_tasks").upgrade()
     ddl = output.getvalue()
     assert "CREATE TABLE da_core.orders" in ddl
     assert "ALTER TABLE da_core.idempotency_keys" in ddl
@@ -133,6 +135,8 @@ def test_m2_migration_compiles_postgresql_ddl() -> None:
     assert "CREATE TABLE da_core.user_preferences" in ddl
     assert "immutable_notification_target_insert" in ddl
     assert notification_inbox in metadata.sorted_tables
+    assert partner_tasks in metadata.sorted_tables
+    assert "document_task_version_identity" in ddl
     assert document_links in metadata.sorted_tables
     for table in metadata.sorted_tables:
         str(CreateTable(table).compile(dialect=postgresql.dialect()))
