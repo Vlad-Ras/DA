@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection
 
 from da_core.errors import ApiFailure, etag_check, forbidden, not_found
 from da_core.idempotency import reserve
+from da_core.material_models import document_links, order_comments
 from da_core.models import idempotency, outbox, versions, workflows
 from da_core.order_models import order_history, orders
 from da_core.order_service import (
@@ -773,6 +774,24 @@ class ProductionService:
                 )
                 for s in specs
             )
+            protected_stage_ids = set(
+                (
+                    await conn.scalars(
+                        select(document_links.c.stage_id)
+                        .where(
+                            document_links.c.order_id == order_id,
+                            document_links.c.stage_id.is_not(None),
+                            document_links.c.state != "cancelled",
+                        )
+                        .union(
+                            select(order_comments.c.stage_id).where(
+                                order_comments.c.order_id == order_id,
+                                order_comments.c.stage_id.is_not(None),
+                            )
+                        )
+                    )
+                ).all()
+            )
             changed: set[UUID] = set()
             for old_stage in old:
                 new = graph.by_id.get(old_stage.id)
@@ -782,8 +801,10 @@ class ProductionService:
                     "skipped",
                 )
                 if new is None:
-                    if protected:
-                        raise conflict("Нельзя исключать назначенный или начатый этап")
+                    if protected or old_stage.id in protected_stage_ids:
+                        raise conflict(
+                            "Нельзя исключать этап с назначением, материалами или обсуждениями"
+                        )
                     changed.add(old_stage.id)
                     continue
                 structural = (

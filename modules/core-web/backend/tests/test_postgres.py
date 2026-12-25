@@ -1663,3 +1663,167 @@ def test_patch_preserves_invisible_characteristics(local_db: dict[str, str]) -> 
             await engine.dispose()
 
     asyncio.run(scenario())
+
+
+def test_m5_discussion_visibility_history_and_draft_protection(local_db) -> None:
+    from datetime import UTC, datetime
+    from uuid import UUID
+    from zoneinfo import ZoneInfo
+
+    from sqlalchemy import func, select
+
+    from da_core.db import runtime_engine
+    from da_core.discussions import CommentDraft, DiscussionService
+    from da_core.errors import ApiFailure
+    from da_core.material_models import comment_history, notification_outbox
+    from da_core.materials_domain import DiscussionScope
+    from da_core.order_service import OrderService
+    from da_core.orders_domain import Actor, OrderDraft, VerifiedParty
+
+    employee = Actor(
+        uuid4(),
+        "employee",
+        frozenset(
+            {
+                "orders.read",
+                "orders.write",
+                "orders.internal.read",
+                "orders.delete",
+                "orders.participants.manage",
+                "comments.read",
+                "comments.write",
+                "comments.manage",
+            }
+        ),
+    )
+    client = Actor(uuid4(), "client", frozenset({"orders.read", "comments.read", "comments.write"}))
+    partner = Actor(uuid4(), "partner", client.permissions)
+    other_partner = Actor(uuid4(), "partner", client.permissions)
+    outsider = Actor(uuid4(), "client", client.permissions)
+
+    async def scenario() -> None:
+        engine = runtime_engine()
+        assert engine is not None
+        try:
+            orders = OrderService(engine, ZoneInfo("Europe/Moscow"))
+            discussion = DiscussionService(engine, lambda: datetime.now(UTC))
+            created = await orders.create(
+                employee,
+                "m5-discussion-create-00",
+                OrderDraft(title="M5 discussion"),
+                uuid4(),
+                verified_parties=[
+                    VerifiedParty(client.id, "client"),
+                    VerifiedParty(partner.id, "partner"),
+                    VerifiedParty(other_partner.id, "partner"),
+                ],
+            )
+            order_id = UUID(created.data["id"])
+            internal = await discussion.create(
+                employee,
+                order_id,
+                CommentDraft(scope=DiscussionScope(audience="internal"), text="internal-only"),
+                "m5-discussion-msg-001",
+                uuid4(),
+            )
+            draft = CommentDraft(scope=DiscussionScope(audience="client"), text="customer-visible")
+            visible = await discussion.create(
+                employee, order_id, draft, "m5-discussion-msg-002", uuid4()
+            )
+            replay = await discussion.create(
+                employee, order_id, draft, "m5-discussion-msg-002", uuid4()
+            )
+            assert replay == visible
+            for index, person in enumerate((partner, other_partner)):
+                await discussion.create(
+                    employee,
+                    order_id,
+                    CommentDraft(
+                        scope=DiscussionScope(audience="partner", partner_id=person.id),
+                        text=f"partner-only-{index}",
+                    ),
+                    f"m5-discussion-partner-{index}",
+                    uuid4(),
+                )
+            listing = await discussion.list_comments(client, order_id, 1, 100)
+            assert listing["totalItems"] == 1
+            assert listing["data"][0]["id"] == str(visible.id)
+            assert (await discussion.list_comments(employee, order_id, 1, 100))["totalItems"] == 4
+            for actor, expected in ((partner, 403), (outsider, 404)):
+                with pytest.raises(ApiFailure) as error:
+                    await discussion.list_comments(actor, order_id, 1, 100)
+                assert error.value.status == expected
+            with pytest.raises(ApiFailure) as error:
+                await discussion.mutate(
+                    employee,
+                    order_id,
+                    internal.id,
+                    "m5-discussion-edit-001",
+                    '"stale"',
+                    uuid4(),
+                    text="changed",
+                )
+            assert error.value.status == 412
+            edited = await discussion.mutate(
+                employee,
+                order_id,
+                internal.id,
+                "m5-discussion-edit-001",
+                internal.tag,
+                uuid4(),
+                text="changed",
+            )
+            await discussion.mutate(
+                employee,
+                order_id,
+                edited.id,
+                "m5-discussion-delete-01",
+                edited.tag,
+                uuid4(),
+                remove=True,
+            )
+            assert (await discussion.list_comments(employee, order_id, 1, 100))["totalItems"] == 3
+            history = await discussion.history(employee, order_id, internal.id, 1, 100)
+            assert history["totalItems"] == 3
+            async with engine.connect() as conn:
+                assert (
+                    await conn.scalar(
+                        select(func.count())
+                        .select_from(comment_history)
+                        .where(comment_history.c.comment_id == internal.id)
+                    )
+                    == 3
+                )
+                assert (
+                    await conn.scalar(
+                        select(func.count())
+                        .select_from(notification_outbox)
+                        .where(notification_outbox.c.order_id == order_id)
+                    )
+                    == 6
+                )
+            draft_order = await orders.create(
+                employee, "m5-protected-draft-01", OrderDraft(title="M5 protected draft"), uuid4()
+            )
+            draft_id = UUID(draft_order.data["id"])
+            await discussion.create(
+                employee,
+                draft_id,
+                CommentDraft(scope=DiscussionScope(audience="internal"), text="retain history"),
+                "m5-protected-comment",
+                uuid4(),
+            )
+            with pytest.raises(ApiFailure) as error:
+                await orders.lifecycle(
+                    employee,
+                    draft_id,
+                    "m5-protected-delete-1",
+                    draft_order.etag,
+                    uuid4(),
+                    remove=True,
+                )
+            assert error.value.status == 409
+        finally:
+            await engine.dispose()
+
+    asyncio.run(scenario())
