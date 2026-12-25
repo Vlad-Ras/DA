@@ -1827,3 +1827,208 @@ def test_m5_discussion_visibility_history_and_draft_protection(local_db) -> None
             await engine.dispose()
 
     asyncio.run(scenario())
+
+
+def test_m5_pin_unknown_reconcile_revocation_and_version_approval(local_db) -> None:
+    from datetime import UTC, datetime
+    from uuid import UUID
+    from zoneinfo import ZoneInfo
+
+    from da_core.db import runtime_engine
+    from da_core.document_service import DocumentDraft, DocumentService, UnknownPinResult
+    from da_core.errors import ApiFailure
+    from da_core.materials_domain import DocumentIntent, DocumentVisibility, PinReceipt
+    from da_core.order_service import OrderService
+    from da_core.orders_domain import Actor, OrderDraft, VerifiedParty
+
+    employee = Actor(
+        uuid4(),
+        "employee",
+        frozenset(
+            {
+                "orders.read",
+                "orders.write",
+                "orders.internal.read",
+                "orders.participants.manage",
+                "orders.documents.read",
+                "orders.documents.manage",
+                "orders.documents.approve",
+            }
+        ),
+    )
+    client = Actor(
+        uuid4(),
+        "client",
+        frozenset(
+            {
+                "orders.read",
+                "orders.documents.read",
+                "orders.documents.approve",
+            }
+        ),
+    )
+    stranger = Actor(uuid4(), "employee", employee.permissions)
+    file_id, version1, version2 = uuid4(), uuid4(), uuid4()
+
+    class StorageFixture:
+        def __init__(self) -> None:
+            self.receipts: dict[UUID, PinReceipt] = {}
+            self.fail_after_pin = True
+            self.calls = 0
+
+        async def pin(self, intent: DocumentIntent, bearer: str) -> PinReceipt:
+            assert bearer == "fixture-only-session"
+            self.calls += 1
+            receipt = self.receipts.setdefault(
+                intent.id,
+                PinReceipt(
+                    link_id=intent.id,
+                    file_id=intent.file_id,
+                    version_id=intent.version_id,
+                    size=5000,
+                    sha256="a" * 64,
+                    ready=True,
+                    visibility="external",
+                    name="fixture.pdf",
+                ),
+            )
+            if self.fail_after_pin:
+                raise UnknownPinResult()
+            return receipt
+
+        async def lookup_pin(self, intent: DocumentIntent) -> PinReceipt | None:
+            return self.receipts.get(intent.id)
+
+    async def scenario() -> None:
+        engine = runtime_engine()
+        assert engine is not None
+        storage = StorageFixture()
+        current_identity = employee
+
+        async def refresh(bearer: str) -> Actor:
+            assert bearer == "fixture-only-session"
+            return current_identity
+
+        docs = DocumentService(engine, lambda: datetime.now(UTC), storage, refresh)
+        try:
+            orders = OrderService(engine, ZoneInfo("Europe/Moscow"))
+            created = await orders.create(
+                employee,
+                "m5-document-order-001",
+                OrderDraft(title="M5 storage fixtures"),
+                uuid4(),
+                verified_parties=[VerifiedParty(client.id, "client")],
+            )
+            order_id = UUID(created.data["id"])
+            original = DocumentDraft(
+                file_id=file_id,
+                version_id=version1,
+                category="working",
+                visibility=DocumentVisibility(audiences={"internal", "client"}),
+                required=True,
+                approval_mode="both",
+            )
+            pending = await docs.attach(
+                employee, order_id, original, "m5-document-pin-001", uuid4(), "fixture-only-session"
+            )
+            assert pending.intent.state == "pending"
+            assert pending.intent.sha256 is None
+            assert storage.calls == 1
+            assert await docs.version_protected(file_id, version1)
+            with pytest.raises(ApiFailure) as error:
+                await docs.approve(
+                    employee,
+                    order_id,
+                    pending.intent.id,
+                    version1,
+                    "approved",
+                    None,
+                    "m5-approve-pending-01",
+                    pending.tag,
+                    uuid4(),
+                )
+            assert error.value.status == 422
+            current_identity = Actor(employee.id, employee.kind, frozenset())
+            with pytest.raises(ApiFailure) as error:
+                await docs.reconcile(
+                    employee, order_id, pending.intent.id, uuid4(), "fixture-only-session"
+                )
+            assert error.value.status == 403
+            assert await docs.version_protected(file_id, version1)
+            current_identity = employee
+            active = await docs.reconcile(
+                employee, order_id, pending.intent.id, uuid4(), "fixture-only-session"
+            )
+            assert active.intent.state == "active"
+            assert active.intent.sha256 == "a" * 64
+            assert storage.calls == 1
+            replay = await docs.attach(
+                employee, order_id, original, "m5-document-pin-001", uuid4(), "fixture-only-session"
+            )
+            assert replay == active
+            assert storage.calls == 1
+            with pytest.raises(ApiFailure) as error:
+                await docs.satisfied(stranger, order_id, active.intent.id)
+            assert error.value.status == 404
+            assert not await docs.satisfied(client, order_id, active.intent.id)
+            staff_approval = await docs.approve(
+                employee,
+                order_id,
+                active.intent.id,
+                version1,
+                "approved",
+                None,
+                "m5-staff-approve-001",
+                active.tag,
+                uuid4(),
+            )
+            assert not await docs.satisfied(client, order_id, active.intent.id)
+            client_approval = await docs.approve(
+                client,
+                order_id,
+                active.intent.id,
+                version1,
+                "approved",
+                None,
+                "m5-client-approve-01",
+                staff_approval.tag,
+                uuid4(),
+            )
+            assert await docs.satisfied(client, order_id, client_approval.intent.id)
+            replacement = original.model_copy(
+                update={
+                    "version_id": version2,
+                    "replaces_id": active.intent.id,
+                }
+            )
+            storage.fail_after_pin = False
+            newer = await docs.attach(
+                employee,
+                order_id,
+                replacement,
+                "m5-document-replace-1",
+                uuid4(),
+                "fixture-only-session",
+            )
+            assert newer.intent.version_id == version2
+            assert newer.intent.state == "active"
+            assert not await docs.satisfied(client, order_id, newer.intent.id)
+            assert await docs.version_protected(file_id, version1)
+            assert await docs.version_protected(file_id, version2)
+            with pytest.raises(ApiFailure) as error:
+                await docs.approve(
+                    client,
+                    order_id,
+                    newer.intent.id,
+                    version1,
+                    "approved",
+                    None,
+                    "m5-wrong-version-001",
+                    newer.tag,
+                    uuid4(),
+                )
+            assert error.value.status == 409
+        finally:
+            await engine.dispose()
+
+    asyncio.run(scenario())

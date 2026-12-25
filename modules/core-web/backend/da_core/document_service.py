@@ -1,0 +1,634 @@
+"""Transactional logical document service; the storage port has no transport yet."""
+
+from collections.abc import Awaitable, Callable
+from datetime import datetime
+from typing import Annotated, Any, Protocol
+from uuid import UUID, uuid4
+
+from pydantic import BaseModel, ConfigDict, StrictBool, StringConstraints
+from sqlalchemy import exists, insert, select, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
+
+from da_core.discussions import visibility_from_row
+from da_core.errors import ApiFailure, etag_check, forbidden, not_found
+from da_core.idempotency import Reservation, reserve
+from da_core.material_models import document_approvals, document_history, document_links
+from da_core.materials_domain import (
+    ApprovalDecision,
+    ApprovalMode,
+    Category,
+    Decision,
+    DocumentIntent,
+    DocumentVisibility,
+    GroupName,
+    PinReceipt,
+    approval_role,
+    approval_satisfied,
+    can_see_document,
+    confirm_pin,
+    require_active,
+)
+from da_core.models import idempotency, outbox
+from da_core.order_models import orders, participants
+from da_core.order_service import find
+from da_core.orders_domain import Actor
+from da_core.production_models import order_stages
+
+
+class DocumentDraft(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    file_id: UUID
+    version_id: UUID
+    stage_id: UUID | None = None
+    category: Category
+    group: GroupName | None = None
+    required: StrictBool = False
+    visibility: DocumentVisibility
+    approval_mode: ApprovalMode = "none"
+    replaces_id: UUID | None = None
+
+
+class DocumentSnapshot(BaseModel):
+    intent: DocumentIntent
+    revision: int
+    created_by: UUID
+    replaces_id: UUID | None
+
+    @property
+    def tag(self) -> str:
+        return f'"{self.intent.id}:{self.revision}"'
+
+
+class FileStoragePort(Protocol):
+    """Implement only against a reviewed B protocol. Pin identity is the link ID."""
+
+    async def pin(self, intent: DocumentIntent, bearer: str) -> PinReceipt: ...
+    async def lookup_pin(self, intent: DocumentIntent) -> PinReceipt | None: ...
+
+
+class UnknownPinResult(Exception):
+    """B may have committed; never assume absence or delete the protected intent."""
+
+
+def snapshot(row: Any) -> DocumentSnapshot:
+    return DocumentSnapshot(
+        intent=DocumentIntent(
+            id=row["id"],
+            order_id=row["order_id"],
+            stage_id=row["stage_id"],
+            file_id=row["file_id"],
+            version_id=row["version_id"],
+            category=row["category"],
+            group=row["group_name"],
+            required=row["required"],
+            visibility=visibility_from_row(row),
+            approval_mode=row["approval_mode"],
+            state=row["state"],
+            sha256=row["sha256"],
+            size=row["file_size"],
+            file_visibility=row["file_visibility"],
+            name=row["file_name"],
+        ),
+        revision=row["revision"],
+        created_by=row["created_by"],
+        replaces_id=row["replaces_id"],
+    )
+
+
+def manage(actor: Actor) -> None:
+    actor.require("orders.documents.manage", internal=True)
+    actor.require("orders.documents.read")
+    if not actor.full_view:
+        raise forbidden()
+
+
+def writeable(order: Any) -> None:
+    if order["archived_at"] or order["blocked_at"]:
+        raise ApiFailure(409, "ORDER_PROTECTED", "Заказ закрыт для изменений")
+
+
+async def validate_scope(conn: AsyncConnection, actor: Actor, intent: DocumentIntent) -> None:
+    if not can_see_document(actor, intent.visibility, partner_task_access=False):
+        raise forbidden()
+    if intent.visibility.partner_id is not None:
+        if not await conn.scalar(
+            select(
+                exists(
+                    select(participants.c.user_id).where(
+                        participants.c.order_id == intent.order_id,
+                        participants.c.user_id == intent.visibility.partner_id,
+                        participants.c.kind == "partner",
+                    )
+                )
+            )
+        ):
+            raise not_found()
+    if intent.stage_id is not None:
+        if not await conn.scalar(
+            select(
+                exists(
+                    select(order_stages.c.id).where(
+                        order_stages.c.order_id == intent.order_id,
+                        order_stages.c.id == intent.stage_id,
+                        order_stages.c.retired_at.is_(None),
+                    )
+                )
+            )
+        ):
+            raise not_found()
+
+
+async def get_link(conn: AsyncConnection, order_id: UUID, link_id: UUID) -> DocumentSnapshot:
+    row = (
+        (
+            await conn.execute(
+                select(document_links)
+                .where(
+                    document_links.c.order_id == order_id,
+                    document_links.c.id == link_id,
+                )
+                .with_for_update()
+            )
+        )
+        .mappings()
+        .one_or_none()
+    )
+    if row is None:
+        raise not_found()
+    return snapshot(row)
+
+
+async def record(
+    conn: AsyncConnection,
+    actor: Actor,
+    previous: DocumentSnapshot | None,
+    current: DocumentSnapshot,
+    action: str,
+    now: datetime,
+    correlation: UUID,
+) -> None:
+    # Business history includes metadata; D audit never contains filename, hash or content.
+    await conn.execute(
+        insert(document_history).values(
+            id=uuid4(),
+            order_id=current.intent.order_id,
+            link_id=current.intent.id,
+            actor_id=actor.id,
+            action=action,
+            occurred_at=now,
+            correlation_id=correlation,
+            before=previous.model_dump(mode="json") if previous else None,
+            after=current.model_dump(mode="json"),
+        )
+    )
+    await conn.execute(
+        insert(outbox).values(
+            event_id=uuid4(),
+            actor_id=actor.id,
+            object_id=current.intent.id,
+            object_type="document",
+            action=action,
+            result="success",
+            occurred_at=now,
+            correlation_id=correlation,
+        )
+    )
+    await conn.execute(
+        update(orders)
+        .where(orders.c.id == current.intent.order_id)
+        .values(
+            revision=orders.c.revision + 1,
+            updated_at=now,
+        )
+    )
+
+
+async def store_key(
+    conn: AsyncConnection,
+    actor: Actor,
+    reservation: Reservation[DocumentSnapshot],
+    current: DocumentSnapshot,
+) -> None:
+    await conn.execute(
+        insert(idempotency).values(
+            actor_id=actor.id,
+            operation=reservation.operation,
+            key_hash=reservation.key_digest,
+            request_hash=reservation.payload_digest,
+            order_id=current.intent.order_id,
+            response=current.model_dump(mode="json"),
+            etag=current.tag,
+        )
+    )
+
+
+class DocumentService:
+    def __init__(
+        self,
+        engine: AsyncEngine,
+        clock: Callable[[], datetime],
+        storage: FileStoragePort,
+        refresh_actor: Callable[[str], Awaitable[Actor]],
+    ) -> None:
+        self.engine = engine
+        self.clock = clock
+        self.storage = storage
+        self.refresh_actor = refresh_actor
+
+    async def reserve_link(
+        self,
+        actor: Actor,
+        order_id: UUID,
+        draft: DocumentDraft,
+        key: str,
+        correlation: UUID,
+    ) -> DocumentSnapshot:
+        manage(actor)
+        # Sets must be canonical for idempotent requests across process restarts.
+        payload = draft.model_dump(mode="json")
+        payload["visibility"]["audiences"] = sorted(draft.visibility.audiences)
+        async with self.engine.begin() as conn:
+            await find(conn, actor, order_id)
+            operation = await reserve(
+                conn, actor, f"POST /orders/{order_id}/documents", key, payload, DocumentSnapshot
+            )
+            order = await find(conn, actor, order_id, lock=True)
+            if operation.prior is not None:
+                current = await get_link(conn, order_id, operation.prior.intent.id)
+                await validate_scope(conn, actor, current.intent)
+                return current
+            writeable(order)
+            intent = DocumentIntent(
+                id=uuid4(),
+                order_id=order_id,
+                **draft.model_dump(exclude={"replaces_id"}),
+            )
+            await validate_scope(conn, actor, intent)
+            if draft.replaces_id:
+                previous = await get_link(conn, order_id, draft.replaces_id)
+                await validate_scope(conn, actor, previous.intent)
+                require_active(previous.intent)
+                if (
+                    previous.intent.file_id != intent.file_id
+                    or previous.intent.version_id == intent.version_id
+                    or previous.intent.stage_id != intent.stage_id
+                    or previous.intent.approval_mode != intent.approval_mode
+                ):
+                    raise ApiFailure(
+                        422, "INVALID_REPLACEMENT", "Укажите новую версию того же файла и этапа"
+                    )
+            now = self.clock()
+            row = (
+                (
+                    await conn.execute(
+                        pg_insert(document_links)
+                        .values(
+                            id=intent.id,
+                            order_id=order_id,
+                            stage_id=intent.stage_id,
+                            file_id=intent.file_id,
+                            version_id=intent.version_id,
+                            category=intent.category,
+                            group_name=intent.group,
+                            required=intent.required,
+                            visible_internal="internal" in intent.visibility.audiences,
+                            visible_client="client" in intent.visibility.audiences,
+                            partner_id=intent.visibility.partner_id,
+                            approval_mode=intent.approval_mode,
+                            state="pending",
+                            replaces_id=draft.replaces_id,
+                            created_by=actor.id,
+                            created_at=now,
+                            updated_at=now,
+                        )
+                        .on_conflict_do_nothing()
+                        .returning(*document_links.c)
+                    )
+                )
+                .mappings()
+                .one_or_none()
+            )
+            if row is None:
+                raise ApiFailure(409, "DOCUMENT_EXISTS", "Версия уже связана с этой областью")
+            current = snapshot(row)
+            await record(conn, actor, None, current, "document.reserve", now, correlation)
+            await store_key(conn, actor, operation, current)
+            return current
+
+    async def _confirm(
+        self,
+        actor: Actor,
+        pending: DocumentSnapshot,
+        receipt: PinReceipt,
+        correlation: UUID,
+    ) -> DocumentSnapshot:
+        manage(actor)
+        async with self.engine.begin() as conn:
+            order = await find(conn, actor, pending.intent.order_id, lock=True)
+            current = await get_link(conn, pending.intent.order_id, pending.intent.id)
+            await validate_scope(conn, actor, current.intent)
+            confirmed = confirm_pin(current.intent, receipt)
+            if current.intent.state == "active":
+                return current
+            writeable(order)
+            previous = None
+            if current.replaces_id:
+                previous = await get_link(conn, current.intent.order_id, current.replaces_id)
+                await validate_scope(conn, actor, previous.intent)
+                require_active(previous.intent)
+            now = self.clock()
+            if previous:
+                retired = (
+                    (
+                        await conn.execute(
+                            update(document_links)
+                            .where(
+                                document_links.c.id == previous.intent.id,
+                            )
+                            .values(
+                                state="retired",
+                                retired_at=now,
+                                updated_at=now,
+                                revision=previous.revision + 1,
+                            )
+                            .returning(*document_links.c)
+                        )
+                    )
+                    .mappings()
+                    .one()
+                )
+                await record(
+                    conn,
+                    actor,
+                    previous,
+                    snapshot(retired),
+                    "document.replace_previous",
+                    now,
+                    correlation,
+                )
+            row = (
+                (
+                    await conn.execute(
+                        update(document_links)
+                        .where(
+                            document_links.c.id == current.intent.id,
+                        )
+                        .values(
+                            state="active",
+                            sha256=confirmed.sha256,
+                            file_size=confirmed.size,
+                            file_visibility=confirmed.file_visibility,
+                            file_name=confirmed.name,
+                            revision=current.revision + 1,
+                            updated_at=now,
+                        )
+                        .returning(*document_links.c)
+                    )
+                )
+                .mappings()
+                .one()
+            )
+            result = snapshot(row)
+            await record(conn, actor, current, result, "document.confirm", now, correlation)
+            return result
+
+    async def _fresh(self, expected: Actor, bearer: str) -> Actor:
+        fresh = await self.refresh_actor(bearer)
+        if fresh.id != expected.id or fresh.kind != expected.kind:
+            raise forbidden()
+        manage(fresh)
+        return fresh
+
+    async def attach(
+        self,
+        actor: Actor,
+        order_id: UUID,
+        draft: DocumentDraft,
+        key: str,
+        correlation: UUID,
+        bearer: str,
+    ) -> DocumentSnapshot:
+        actor = await self._fresh(actor, bearer)
+        pending = await self.reserve_link(actor, order_id, draft, key, correlation)
+        if pending.intent.state == "active":
+            return pending
+        if pending.intent.state != "pending":
+            raise ApiFailure(409, "DOCUMENT_STATE_CONFLICT", "Связь уже закрыта")
+        try:
+            receipt = await self.storage.pin(pending.intent, bearer)
+        except UnknownPinResult:
+            # Unknown is a durable pending result, not a successful link or proof of failure.
+            return await self.pending_for_actor(
+                await self._fresh(actor, bearer), order_id, pending.intent.id
+            )
+        return await self._confirm(await self._fresh(actor, bearer), pending, receipt, correlation)
+
+    async def pending_for_actor(
+        self, actor: Actor, order_id: UUID, link_id: UUID
+    ) -> DocumentSnapshot:
+        manage(actor)
+        async with self.engine.begin() as conn:
+            await find(conn, actor, order_id, lock=True)
+            current = await get_link(conn, order_id, link_id)
+            await validate_scope(conn, actor, current.intent)
+            return current
+
+    async def reconcile(
+        self,
+        actor: Actor,
+        order_id: UUID,
+        link_id: UUID,
+        correlation: UUID,
+        bearer: str,
+    ) -> DocumentSnapshot:
+        actor = await self._fresh(actor, bearer)
+        pending = await self.pending_for_actor(actor, order_id, link_id)
+        if pending.intent.state != "pending":
+            return pending
+        try:
+            receipt = await self.storage.lookup_pin(pending.intent)
+        except UnknownPinResult:
+            receipt = None
+        fresh = await self._fresh(actor, bearer)
+        if receipt is None:
+            return await self.pending_for_actor(fresh, order_id, link_id)
+        return await self._confirm(fresh, pending, receipt, correlation)
+
+    async def version_protected(self, file_id: UUID, version_id: UUID) -> bool:
+        # Trusted service boundary must fail closed on any database error; no public endpoint.
+        async with self.engine.connect() as conn:
+            return bool(
+                await conn.scalar(
+                    select(
+                        exists(
+                            select(document_links.c.id).where(
+                                document_links.c.file_id == file_id,
+                                document_links.c.version_id == version_id,
+                                document_links.c.state != "cancelled",
+                            )
+                        )
+                    )
+                )
+            )
+
+    async def approve(
+        self,
+        actor: Actor,
+        order_id: UUID,
+        link_id: UUID,
+        version_id: UUID,
+        decision: Decision,
+        reason: Annotated[str, StringConstraints(max_length=4000)] | None,
+        key: str,
+        if_match: str | None,
+        correlation: UUID,
+    ) -> DocumentSnapshot:
+        actor.require("orders.documents.read")
+        async with self.engine.begin() as conn:
+            await find(conn, actor, order_id)
+            reservation = await reserve(
+                conn,
+                actor,
+                f"approve:{order_id}:{link_id}",
+                key,
+                {
+                    "version_id": str(version_id),
+                    "decision": decision,
+                    "reason": reason,
+                    "if_match": if_match,
+                },
+                DocumentSnapshot,
+            )
+            order = await find(conn, actor, order_id, lock=True)
+            current = await get_link(conn, order_id, link_id)
+            await validate_scope(conn, actor, current.intent)
+            role = approval_role(actor, current.intent.approval_mode)
+            require_active(current.intent)
+            if version_id != current.intent.version_id:
+                raise ApiFailure(409, "VERSION_CONFLICT", "Версия документа изменилась")
+            if reservation.prior is not None:
+                return reservation.prior
+            writeable(order)
+            etag_check(if_match, current.tag)
+            if decision not in ("approved", "rejected") or (
+                reason is not None and len(reason) > 4000
+            ):
+                raise ApiFailure(422, "VALIDATION_ERROR", "Недопустимое решение или причина")
+            now = self.clock()
+            row = (
+                (
+                    await conn.execute(
+                        update(document_links)
+                        .where(
+                            document_links.c.id == link_id,
+                        )
+                        .values(
+                            revision=current.revision + 1,
+                            updated_at=now,
+                        )
+                        .returning(*document_links.c)
+                    )
+                )
+                .mappings()
+                .one()
+            )
+            result = snapshot(row)
+            await conn.execute(
+                insert(document_approvals).values(
+                    id=uuid4(),
+                    link_id=link_id,
+                    version_id=version_id,
+                    actor_id=actor.id,
+                    role=role,
+                    decision=decision,
+                    revision=result.revision,
+                    reason=reason,
+                    occurred_at=now,
+                    correlation_id=correlation,
+                )
+            )
+            await record(conn, actor, current, result, "document.approval", now, correlation)
+            await store_key(conn, actor, reservation, result)
+            return result
+
+    async def satisfied(self, actor: Actor, order_id: UUID, link_id: UUID) -> bool:
+        actor.require("orders.documents.read")
+        async with self.engine.begin() as conn:
+            await find(conn, actor, order_id, lock=True)
+            current = await get_link(conn, order_id, link_id)
+            await validate_scope(conn, actor, current.intent)
+            require_active(current.intent)
+            rows = (
+                await conn.execute(
+                    select(document_approvals).where(
+                        document_approvals.c.link_id == link_id,
+                        document_approvals.c.version_id == current.intent.version_id,
+                    )
+                )
+            ).mappings()
+            return approval_satisfied(
+                current.intent.approval_mode,
+                link_id,
+                current.intent.version_id,
+                (
+                    ApprovalDecision.model_validate(
+                        {k: r[k] for k in ApprovalDecision.model_fields}
+                    )
+                    for r in rows
+                ),
+            )
+
+    async def retire(
+        self,
+        actor: Actor,
+        order_id: UUID,
+        link_id: UUID,
+        key: str,
+        if_match: str | None,
+        correlation: UUID,
+    ) -> DocumentSnapshot:
+        """A tombstone never unpins historical versions, even with no approvals."""
+        manage(actor)
+        async with self.engine.begin() as conn:
+            await find(conn, actor, order_id)
+            operation = await reserve(
+                conn,
+                actor,
+                f"retire:{order_id}:{link_id}",
+                key,
+                {"if_match": if_match},
+                DocumentSnapshot,
+            )
+            order = await find(conn, actor, order_id, lock=True)
+            current = await get_link(conn, order_id, link_id)
+            await validate_scope(conn, actor, current.intent)
+            if operation.prior is not None:
+                return operation.prior
+            writeable(order)
+            require_active(current.intent)
+            etag_check(if_match, current.tag)
+            now = self.clock()
+            row = (
+                (
+                    await conn.execute(
+                        update(document_links)
+                        .where(
+                            document_links.c.id == link_id,
+                        )
+                        .values(
+                            state="retired",
+                            retired_at=now,
+                            updated_at=now,
+                            revision=current.revision + 1,
+                        )
+                        .returning(*document_links.c)
+                    )
+                )
+                .mappings()
+                .one()
+            )
+            result = snapshot(row)
+            await record(conn, actor, current, result, "document.retire", now, correlation)
+            await store_key(conn, actor, operation, result)
+            return result
