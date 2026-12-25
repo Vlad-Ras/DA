@@ -4,6 +4,21 @@
 # command exits 0 on success (offline/mocked dependencies). Runtime listens on
 # 8080, implements GET /health + executable /da/health, and /da/migrate apply
 # (database-only, idempotent and backward compatible). No desktop build here.
+# Keep the enclosing mktemp directory private, but preserve deterministic
+# Git archive modes inside the image (otherwise nonroot cannot read 0600 files).
+archive_context() {
+  local repo="$1" commit="$2" ctx="$3"
+  shift 3
+  git -c tar.umask=0022 -C "$repo" archive "$commit" "$@" |
+    tar --same-permissions -xf - -C "$ctx"
+}
+module_source_hash() {
+  local repo="$1" commit="$2" module="$3"
+  git -C "$repo" ls-tree "$commit" -- "modules/$module" contracts shared deploy/scripts/release-driver |
+    sha256sum | cut -d' ' -f1
+}
+# Pure helpers can be exercised offline without any server preflight or actions.
+if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then return 0; fi
 set -Eeuo pipefail
 shopt -s inherit_errexit
 umask 077
@@ -61,14 +76,14 @@ module_tag() {
   awk -F= -v key="$key" '$1==key {print $2}' "$tags"
 }
 build() {
-  local module="$1" hash="$2" ctx paths
+  local module="$1" hash="$2" ctx paths path
   ctx=$(mktemp -d "$DA_STATE/build.XXXXXXXX")
   paths=("modules/$module")
   for path in contracts shared; do
     if git -C "$release" cat-file -e "$sha:$path" 2>/dev/null; then paths+=("$path"); fi
   done
   # Only tracked input, no local secrets, no other team's source tree.
-  if ! git -C "$release" archive "$sha" "${paths[@]}" | tar -xf - -C "$ctx"; then rm -rf "$ctx"; return 1; fi
+  if ! archive_context "$release" "$sha" "$ctx" "${paths[@]}"; then rm -rf "$ctx"; return 1; fi
   if ! docker buildx build --builder "$DA_BUILDER" --load --target test \
       -f "$ctx/modules/$module/Dockerfile" -t "da/$module-test:$hash" "$ctx" ||
      ! docker run --rm --network none --cpus=1 --memory=2560m --memory-swap=2560m \
@@ -83,9 +98,9 @@ make_tags() {
   local module hash key
   : > "$tags.tmp"
   for module in "${all_modules[@]}"; do
-    # Paths and tree ids incorporate all contract/shared changes; independent
-    # modules reuse their existing image if both build and tests passed before.
-    hash=$(git -C "$release" ls-tree "$sha" -- "modules/$module" contracts shared | sha256sum | cut -d' ' -f1)
+    # Include the driver itself: images built with faulty extraction rules
+    # must not be reused, but unrelated module/document changes keep their cache.
+    hash=$(module_source_hash "$release" "$sha" "$module")
     case "$module" in core-web) key=DA_CORE_TAG;; files) key=DA_FILES_TAG;; admin-security) key=DA_ADMIN_TAG;; esac
     if [[ -f "$release/modules/$module/Dockerfile" ]]; then
       if ! docker image inspect "da/$module:$hash" >/dev/null 2>&1; then build "$module" "$hash"; fi

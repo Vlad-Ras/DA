@@ -36,5 +36,10 @@ COPY --from=web-build /build/dist /da/web
 COPY --chmod=755 modules/core-web/scripts/health /da/health
 COPY --chmod=755 modules/core-web/scripts/migrate /da/migrate
 USER 65532:65532
+# Verify actual copied files as the runtime UID, not as the builder's root.
+RUN test -r /da/web/index.html && test -x /da/web/assets \
+    && test -x /da/health && test -x /da/migrate \
+    && test -r /da/backend/da_core/migrations/env.py \
+    && python -c "import da_core.app, da_core.migrate"
 EXPOSE 8080
 CMD ["uvicorn", "da_core.app:app", "--host", "0.0.0.0", "--port", "8080", "--no-access-log"]
