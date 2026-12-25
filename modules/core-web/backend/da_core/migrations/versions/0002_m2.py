@@ -61,6 +61,9 @@ def upgrade() -> None:
         "order_number_policy_history",
         Column("revision", BigInteger, primary_key=True),
         Column("actor_id", UUID(as_uuid=True), nullable=False),
+        Column("key_hash", String(64), nullable=False),
+        Column("request_hash", String(64), nullable=False),
+        UniqueConstraint("actor_id", "key_hash", name="order_number_policy_idempotency"),
         Column("occurred_at", DateTime(timezone=True), nullable=False),
         Column("correlation_id", UUID(as_uuid=True), nullable=False),
         Column("before", JSONB, nullable=False),
@@ -170,6 +173,14 @@ def upgrade() -> None:
     op.add_column(
         "idempotency_keys",
         Column("order_id", UUID(as_uuid=True), ForeignKey("da_core.orders.id"), nullable=True),
+        schema=S,
+    )
+    op.add_column("outbox_events", Column("last_error", String(64), nullable=True), schema=S)
+    op.create_index(
+        "outbox_pending_due_idx",
+        "outbox_events",
+        ["next_attempt_at", "event_id"],
+        postgresql_where=text("delivered_at IS NULL"),
         schema=S,
     )
     op.create_check_constraint(

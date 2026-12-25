@@ -35,7 +35,7 @@ def test_auth_unconfigured_fails_closed(tmp_path: Path) -> None:
 
 def test_d_refusal_never_reaches_database(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("DA_AUTH_URL", "http://admin-security:8080")
-    monkeypatch.setenv("DA_INTERNAL_TOKEN", "fixture-service-token-not-production")
+    monkeypatch.setenv("DA_A_TO_D_TOKEN", "fixture-service-token-not-production")
 
     def d(request: httpx.Request) -> httpx.Response:
         assert request.url.path == "/api/v1/auth/me"
@@ -90,7 +90,7 @@ def test_duplicate_stage_positions_rejected(tmp_path: Path) -> None:
 
 def test_auth_service_outage_does_not_authorize(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("DA_AUTH_URL", "http://admin-security:8080")
-    monkeypatch.setenv("DA_INTERNAL_TOKEN", "fixture-service-token-not-production")
+    monkeypatch.setenv("DA_A_TO_D_TOKEN", "fixture-service-token-not-production")
 
     def d(request: httpx.Request) -> httpx.Response:
         raise httpx.ConnectError("fixture failure, no secret", request=request)

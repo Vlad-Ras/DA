@@ -70,12 +70,18 @@ async def replace_template_fields(
     if_match: str | None,
     definitions: Sequence[FieldDefinition],
     correlation_id: UUID,
+    *,
+    explicit_ids: frozenset[UUID] = frozenset(),
 ) -> TemplateFields:
     actor.require("workflows.write", internal=True)
     if any(d.template_definition_id is not None for d in definitions):
         raise invalid("Определение шаблона не является снимком другого поля")
     validate_values(definitions, {}, require_required=False)
-    payload = {"if_match": if_match, "definitions": canonical_fields(definitions)}
+    payload = {
+        "if_match": if_match,
+        "definitions": canonical_fields(definitions),
+        "explicit_ids": sorted(str(i) for i in explicit_ids),
+    }
     async with engine.begin() as conn:
         if await conn.scalar(select(workflows.c.id).where(workflows.c.id == workflow_id)) is None:
             raise not_found()
@@ -100,6 +106,8 @@ async def replace_template_fields(
             return reservation.prior
         previous = await _load(conn, workflow_id, row["revision"])
         etag_check(if_match, previous.tag)
+        if explicit_ids - {d.id for d in previous.definitions}:
+            raise invalid("Неизвестное поле шаблона")
         if row["archived"]:
             raise ApiFailure(409, "WORKFLOW_ARCHIVED", "Архивный шаблон нельзя редактировать")
         await conn.execute(

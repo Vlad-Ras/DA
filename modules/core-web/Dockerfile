@@ -22,7 +22,8 @@ COPY --from=test-dependencies /da/.venv /da/.venv
 WORKDIR /da/backend
 COPY modules/core-web/backend/ ./
 COPY --from=web-build /build/dist /da/web
-ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PATH="/da/.venv/bin:$PATH" DA_TEST_PG_BIN="/usr/lib/postgresql/17/bin"
+COPY contracts/openapi.yaml /da/contracts/openapi.yaml
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PATH="/da/.venv/bin:$PATH" DA_TEST_PG_BIN="/usr/lib/postgresql/17/bin" DA_CONTRACT_PATH="/da/contracts/openapi.yaml"
 USER postgres
 ENTRYPOINT []
 CMD ["sh", "-ec", "ruff check --no-cache . && mypy --cache-dir /tmp/da-mypy da_core && python -m pytest -q -p no:cacheprovider"]
@@ -40,6 +41,6 @@ USER 65532:65532
 RUN test -r /da/web/index.html && test -x /da/web/assets \
     && test -x /da/health && test -x /da/migrate \
     && test -r /da/backend/da_core/migrations/env.py \
-    && python -c "import da_core.app, da_core.migrate"
+    && python -c "from zoneinfo import ZoneInfo; ZoneInfo('Europe/Moscow'); import da_core.app, da_core.migrate"
 EXPOSE 8080
 CMD ["uvicorn", "da_core.app:app", "--host", "0.0.0.0", "--port", "8080", "--no-access-log"]

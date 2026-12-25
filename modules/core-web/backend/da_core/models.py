@@ -78,6 +78,7 @@ outbox = Table(
     Column("attempts", Integer, nullable=False, server_default="0"),
     Column("next_attempt_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
     Column("delivered_at", DateTime(timezone=True), nullable=True),
+    Column("last_error", String(64), nullable=True),
     CheckConstraint("attempts >= 0", name="outbox_attempts_nonnegative"),
     CheckConstraint("result IN ('success', 'failure')", name="outbox_result_valid"),
 )

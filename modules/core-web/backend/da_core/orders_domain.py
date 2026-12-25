@@ -213,11 +213,18 @@ def visible_field_values(
     for definition in definitions:
         if not field_visible(actor, definition):
             continue
-        data = definition.model_dump(mode="json")
-        if not actor.internal:
-            data = {key: data[key] for key in ("id", "name", "kind", "required", "choices")}
+        data = api_field_definition(definition, external=not actor.internal)
         result.append({"definition": data, "value": values.get(definition.id)})
     return result
+
+
+def api_field_definition(definition: FieldDefinition, *, external: bool = False) -> dict[str, Any]:
+    data = definition.model_dump(mode="json")
+    if external:
+        return {key: data[key] for key in ("id", "name", "kind", "required", "choices")}
+    data["visibleTo"] = sorted(data.pop("visible_to"))
+    data["templateDefinitionId"] = data.pop("template_definition_id")
+    return data
 
 
 def strict_deadline_input(value: object, *, calendar: bool) -> object:
@@ -328,6 +335,7 @@ class OrderSearch(BaseModel):
     client_id: UUID | None = None
     partner_id: UUID | None = None
     participant_id: UUID | None = None
+    stage_id: UUID | None = None
     archived: StrictBool | None = False
     sort_by: Literal["createdAt", "updatedAt", "deadline", "number"] = "number"
     sort_order: Literal["asc", "desc"] = "asc"
@@ -344,7 +352,15 @@ class OrderSearch(BaseModel):
         actor.require("orders.read")
         if not actor.full_view and (
             self.sort_by in ("createdAt", "updatedAt")
-            or any((self.assignee_id, self.client_id, self.partner_id, self.participant_id))
+            or any(
+                (
+                    self.assignee_id,
+                    self.client_id,
+                    self.partner_id,
+                    self.participant_id,
+                    self.stage_id,
+                )
+            )
         ):
             raise forbidden()
 

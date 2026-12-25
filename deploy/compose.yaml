@@ -62,6 +62,9 @@ services:
     image: "da/core-web:${DA_CORE_TAG:?release tag required}"
     environment:
       <<: *app-env
+      DA_A_TO_D_TOKEN: "${DA_A_TO_D_TOKEN:-}"
+      DA_D_TO_A_TOKEN: "${DA_D_TO_A_TOKEN:-}"
+      DA_ORGANIZATION_TIMEZONE: "${DA_ORGANIZATION_TIMEZONE:-Europe/Moscow}"
       DA_DB_USER: da_core
       DA_DB_SCHEMA: da_core
       DA_DB_PASSWORD: "${DA_CORE_DB_PASSWORD:?set in private env}"
@@ -90,6 +93,8 @@ services:
     image: "da/admin-security:${DA_ADMIN_TAG:?release tag required}"
     environment:
       <<: *app-env
+      DA_A_TO_D_TOKEN: "${DA_A_TO_D_TOKEN:-}"
+      DA_D_TO_A_TOKEN: "${DA_D_TO_A_TOKEN:-}"
       DA_DB_USER: da_admin
       DA_DB_SCHEMA: da_admin
       DA_DB_PASSWORD: "${DA_ADMIN_DB_PASSWORD:?set in private env}"

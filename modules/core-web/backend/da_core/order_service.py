@@ -1,7 +1,9 @@
 """Transactional M2 order service; HTTP routes await the agreed contract and D."""
 
+import hashlib
+import json
 from collections import defaultdict
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from typing import Any
@@ -20,6 +22,7 @@ from sqlalchemy import (
     insert,
     or_,
     select,
+    text,
     update,
 )
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -60,6 +63,30 @@ from da_core.orders_domain import (
     validate_values,
     visible_field_values,
 )
+
+PartyClaims = Sequence[tuple[UUID, PartyKind]]
+PartyVerifier = Callable[[PartyClaims], Awaitable[Sequence[VerifiedParty]]]
+
+
+def claims_as_parties(claims: PartyClaims) -> tuple[VerifiedParty, ...]:
+    # Only for deterministic payload hashing before verification, never persistence.
+    return tuple(VerifiedParty(uid, kind) for uid, kind in claims)
+
+
+async def resolve_parties(
+    actor: Actor,
+    claims: PartyClaims | None,
+    verified: Sequence[VerifiedParty],
+    verifier: PartyVerifier | None,
+) -> tuple[VerifiedParty, ...]:
+    if claims is None:
+        return checked_parties(actor, verified)
+    if verified or (claims and verifier is None):
+        raise ApiFailure(503, "AUTH_UNAVAILABLE", "Не подтверждены участники")
+    parties = await verifier(claims) if claims and verifier is not None else ()
+    if set((p.user_id, p.kind) for p in parties) != set(claims):
+        raise ApiFailure(503, "AUTH_UNAVAILABLE", "Не подтверждены участники")
+    return checked_parties(actor, parties)
 
 
 class Party(BaseModel):
@@ -121,6 +148,13 @@ def canonical_parties(parties: Sequence[VerifiedParty] | None) -> list[dict[str,
 
 def canonical_values(values: Mapping[UUID, object] | None) -> dict[str, object] | None:
     return None if values is None else {str(k): v for k, v in values.items()}
+
+
+def membership_projection(snapshot: OrderSnapshot) -> OrderResult:
+    return OrderResult(
+        {"participants": [{"userId": str(p.user_id), "kind": p.kind} for p in snapshot.parties]},
+        snapshot.tag,
+    )
 
 
 def project(actor: Actor, snapshot: OrderSnapshot) -> OrderResult:
@@ -399,9 +433,50 @@ class OrderService:
         policy: NumberPolicy,
         expected_revision: int,
         correlation_id: UUID,
+        *,
+        key: str,
     ) -> int:
         actor.require("orders.numbering.manage", internal=True)
+        if not 16 <= len(key) <= 128 or not key.strip():
+            raise invalid("Некорректный ключ операции")
+        key_hash = hashlib.sha256(key.encode()).hexdigest()
+        new = policy.model_dump(mode="json")
+        request_hash = hashlib.sha256(
+            json.dumps(
+                {"policy": new, "revision": expected_revision},
+                sort_keys=True,
+                ensure_ascii=False,
+                separators=(",", ":"),
+            ).encode()
+        ).hexdigest()
+        lock_key = int.from_bytes(
+            hashlib.sha256(f"{actor.id}:order-numbering:{key_hash}".encode()).digest()[:8],
+            "big",
+            signed=True,
+        )
         async with self.engine.begin() as conn:
+            if not await conn.scalar(
+                text("SELECT pg_try_advisory_xact_lock(:key)"), {"key": lock_key}
+            ):
+                raise ApiFailure(409, "REQUEST_IN_PROGRESS", "Запрос ещё выполняется")
+            previous = (
+                (
+                    await conn.execute(
+                        select(number_policy_history).where(
+                            number_policy_history.c.actor_id == actor.id,
+                            number_policy_history.c.key_hash == key_hash,
+                        )
+                    )
+                )
+                .mappings()
+                .one_or_none()
+            )
+            if previous is not None:
+                if previous["request_hash"] != request_hash:
+                    raise ApiFailure(
+                        422, "IDEMPOTENCY_CONFLICT", "Ключ использован для другого запроса"
+                    )
+                return int(previous["revision"])
             old = (
                 (
                     await conn.execute(
@@ -416,7 +491,6 @@ class OrderService:
             if old["revision"] != expected_revision:
                 raise ApiFailure(412, "STALE_VERSION", "Настройки нумерации изменены")
             next_revision = expected_revision + 1
-            new = policy.model_dump(mode="json")
             now = self.clock()
             await conn.execute(
                 update(number_policy)
@@ -434,6 +508,8 @@ class OrderService:
                     correlation_id=correlation_id,
                     before=old["policy"],
                     after=new,
+                    key_hash=key_hash,
+                    request_hash=request_hash,
                 )
             )
             await conn.execute(
@@ -494,12 +570,17 @@ class OrderService:
         definitions: Sequence[FieldDefinition] = (),
         values: Mapping[UUID, object] | None = None,
         verified_parties: Sequence[VerifiedParty] = (),
+        claimed_parties: PartyClaims | None = None,
+        verifier: PartyVerifier | None = None,
         confirm_required: bool = False,
     ) -> OrderResult:
         actor.require("orders.write", internal=True)
         if definitions and not actor.full_view:
             raise forbidden()
-        parties = checked_parties(actor, verified_parties)
+        parties = checked_parties(
+            actor,
+            claims_as_parties(claimed_parties) if claimed_parties is not None else verified_parties,
+        )
         checked = validate_values(definitions, values or {}, require_required=confirm_required)
         payload = {
             "draft": draft.model_dump(mode="json"),
@@ -515,6 +596,7 @@ class OrderService:
             if mutation.prior is not None:
                 await find(conn, actor, mutation.prior.id)
                 return project(actor, mutation.prior)
+            parties = await resolve_parties(actor, claimed_parties, verified_parties, verifier)
             now = self.clock()
             result = await self._create(conn, actor, draft, definitions, checked, parties, now)
             await remember(conn, actor, mutation, result, None, "order.create", now, correlation_id)
@@ -573,6 +655,8 @@ class OrderService:
 
     async def list(self, actor: Actor, query: OrderSearch) -> dict[str, Any]:
         query.authorize_filters(actor)
+        if query.stage_id is not None:
+            raise ApiFailure(503, "PRODUCTION_UNAVAILABLE", "Этапы производства пока недоступны")
         conditions = [orders.c.deleted_at.is_(None), scope(actor)]
         if query.archived is not None:
             conditions.append(
@@ -715,17 +799,35 @@ class OrderService:
         definitions: Sequence[FieldDefinition] | None = None,
         values: Mapping[UUID, object] | None = None,
         verified_parties: Sequence[VerifiedParty] | None = None,
+        claimed_parties: PartyClaims | None = None,
+        verifier: PartyVerifier | None = None,
+        explicit_field_ids: frozenset[UUID] = frozenset(),
         confirm_required: bool = False,
+        membership_only: bool = False,
     ) -> OrderResult:
-        actor.require("orders.write", internal=True)
+        actor.require(
+            "orders.participants.manage" if membership_only else "orders.write", internal=True
+        )
+        replacing_parties = verified_parties is not None or claimed_parties is not None
+        if membership_only and (
+            not replacing_parties
+            or patch.model_fields_set
+            or definitions is not None
+            or values is not None
+            or confirm_required
+        ):
+            raise invalid("Операция заменяет только участников")
         if definitions is not None or values is not None or confirm_required:
             if not actor.full_view:
                 raise forbidden()
-        if verified_parties is not None:
+        parties = (
+            claims_as_parties(claimed_parties) if claimed_parties is not None else verified_parties
+        )
+        if replacing_parties:
             actor.require("orders.participants.manage", internal=True)
-            checked_parties(actor, verified_parties)
+            checked_parties(actor, parties or ())
         changes = patch.model_dump(exclude_unset=True)
-        if not changes and definitions is None and values is None and verified_parties is None:
+        if not changes and definitions is None and values is None and not replacing_parties:
             if not confirm_required:
                 raise invalid("Нет изменений")
         payload = {
@@ -733,17 +835,25 @@ class OrderService:
             "if_match": if_match,
             "definitions": canonical_fields(definitions),
             "values": canonical_values(values),
-            "parties": canonical_parties(verified_parties),
+            "parties": canonical_parties(parties),
+            "explicit_field_ids": sorted(str(i) for i in explicit_field_ids),
             "confirm_required": confirm_required,
         }
         async with self.engine.begin() as conn:
             await find(conn, actor, order_id)
-            mutation = await reserve(
-                conn, actor, f"PATCH /api/v1/orders/{order_id}", key, payload, OrderSnapshot
+            operation = (
+                f"PUT /api/v1/orders/{order_id}/participants"
+                if membership_only
+                else f"PATCH /api/v1/orders/{order_id}"
             )
+            mutation = await reserve(conn, actor, operation, key, payload, OrderSnapshot)
             row = await find(conn, actor, order_id, lock=True)
             if mutation.prior is not None:
-                return project(actor, mutation.prior)
+                return (
+                    membership_projection(mutation.prior)
+                    if membership_only
+                    else project(actor, mutation.prior)
+                )
             previous = (await load_snapshots(conn, [row]))[0]
             etag_check(if_match, previous.tag)
             if previous.archived_at is not None:
@@ -753,6 +863,8 @@ class OrderService:
                 changes.get("deadline_date", previous.deadline_date),
             )
             if definitions is not None or values is not None or confirm_required:
+                if explicit_field_ids - {d.id for d in previous.definitions}:
+                    raise invalid("Неизвестное поле заказа")
                 selected = previous.definitions if definitions is None else definitions
                 retained: dict[UUID, object] = {
                     k: v for k, v in previous.values.items() if k in {d.id for d in selected}
@@ -760,8 +872,11 @@ class OrderService:
                 retained.update(values or {})
                 checked = validate_values(selected, retained, require_required=confirm_required)
                 await write_fields(conn, order_id, selected, checked)
-            if verified_parties is not None:
-                await write_parties(conn, order_id, verified_parties)
+            if replacing_parties:
+                checked_members = await resolve_parties(
+                    actor, claimed_parties, verified_parties or (), verifier
+                )
+                await write_parties(conn, order_id, checked_members)
             now = self.clock()
             updated = (
                 (
@@ -780,9 +895,25 @@ class OrderService:
             )
             result = (await load_snapshots(conn, [updated]))[0]
             await remember(
-                conn, actor, mutation, result, previous, "order.update", now, correlation_id
+                conn,
+                actor,
+                mutation,
+                result,
+                previous,
+                ("order.participants.replace" if membership_only else "order.update"),
+                now,
+                correlation_id,
             )
-        return project(actor, result)
+        return membership_projection(result) if membership_only else project(actor, result)
+
+    async def participants(self, actor: Actor, order_id: UUID) -> OrderResult:
+        actor.require("orders.participants.manage", internal=True)
+        async with self.engine.connect() as conn:
+            await conn.execution_options(isolation_level="REPEATABLE READ")
+            async with conn.begin():
+                row = await find(conn, actor, order_id)
+                snapshot = (await load_snapshots(conn, [row]))[0]
+        return membership_projection(snapshot)
 
     async def copy(
         self,
@@ -793,10 +924,11 @@ class OrderService:
         correlation_id: UUID,
         *,
         verified_parties: Sequence[VerifiedParty] = (),
+        verifier: PartyVerifier | None = None,
     ) -> OrderResult:
         actor.require("orders.read")
         actor.require("orders.write", internal=True)
-        if selection.fields - {"title"} and not actor.full_view:
+        if selection.fields - {"title", "deadline"} and not actor.full_view:
             raise forbidden()
         if "participants" in selection.fields:
             actor.require("orders.participants.manage", internal=True)
@@ -806,7 +938,6 @@ class OrderService:
         payload = {
             "title": selection.title,
             "fields": sorted(selection.fields),
-            "parties": canonical_parties(parties),
         }
         async with self.engine.begin() as conn:
             await find(conn, actor, source_id)
@@ -818,6 +949,10 @@ class OrderService:
                 await find(conn, actor, mutation.prior.id)
                 return project(actor, mutation.prior)
             source = (await load_snapshots(conn, [row]))[0]
+            if "participants" in selection.fields and verifier is not None:
+                parties = await resolve_parties(
+                    actor, [(p.user_id, p.kind) for p in source.parties], (), verifier
+                )
             if "participants" in selection.fields and set(
                 (p.user_id, p.kind) for p in source.parties
             ) != set((p.user_id, p.kind) for p in parties):
@@ -874,8 +1009,8 @@ class OrderService:
             etag_check(if_match, previous.tag)
             if remove:
                 # M2 owns only draft orders with membership/fields. M3/M5 must
-                # extend this guard for stage relations and document links
-                # before DELETE can be wired to the public API.
+                # extend this guard before enabling stage relations or logical
+                # document links. Tombstones never erase physical data.
                 if previous.state != "draft" or previous.parties:
                     raise ApiFailure(409, "ORDER_PROTECTED", "Заказ имеет защищённые связи")
             elif previous.archived_at is not None:
