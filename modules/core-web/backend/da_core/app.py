@@ -24,6 +24,7 @@ from da_core.db import database_ready, runtime_engine
 from da_core.errors import ApiFailure, error, unavailable
 from da_core.order_api import build_router
 from da_core.order_service import OrderService
+from da_core.production_api import build_production_router
 from da_core.workflows import WorkflowInput, create_workflow, get_workflow
 
 log = logging.getLogger(__name__)
@@ -173,6 +174,7 @@ def create_app(
         return JSONResponse(content=result.model_dump(mode="json"), headers={"ETag": tag})
 
     app.include_router(build_router(auth, engine, order_service))
+    app.include_router(build_production_router(auth, engine, order_service))
     if (root / "assets").is_dir():
         app.mount("/assets", StaticFiles(directory=root / "assets"), name="web-assets")
     return app

@@ -42,6 +42,9 @@ stages = Table(
     Column("name", String(128), nullable=False),
     Column("external_status", String(128), nullable=False),
     Column("position", BigInteger, nullable=False),
+    Column("required", Boolean, nullable=False, server_default="true"),
+    Column("dependencies", JSONB, nullable=True),
+    Column("readiness", JSONB, nullable=False, server_default='["manual"]'),
     UniqueConstraint("workflow_id", "position", name="workflow_stage_position_unique"),
     CheckConstraint("position >= 0", name="stage_position_nonnegative"),
     CheckConstraint("length(btrim(name)) > 0", name="stage_name_nonempty"),
@@ -96,4 +99,30 @@ idempotency = Table(
     Column("response", JSONB, nullable=False),
     Column("etag", String(256), nullable=False),
     Column("created_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
+)
+
+
+versions = Table(
+    "workflow_versions",
+    metadata,
+    Column("id", UUID(as_uuid=True), primary_key=True),
+    Column(
+        "workflow_id",
+        UUID(as_uuid=True),
+        ForeignKey("da_core.workflow_templates.id"),
+        nullable=False,
+    ),
+    Column("version", BigInteger, nullable=False),
+    Column("draft_revision", BigInteger, nullable=False),
+    Column("snapshot", JSONB, nullable=False),
+    UniqueConstraint("workflow_id", "version", name="workflow_version_unique"),
+    UniqueConstraint("workflow_id", "id", name="workflow_version_identity"),
+    CheckConstraint("version >= 1 AND draft_revision >= 1", name="workflow_version_positive"),
+    CheckConstraint(
+        "coalesce(snapshot->>'id' = id::text AND "
+        "snapshot->>'workflow_id' = workflow_id::text AND "
+        "snapshot->>'version' = version::text AND "
+        "snapshot->>'draft_revision' = draft_revision::text, false)",
+        name="workflow_version_snapshot_identity",
+    ),
 )

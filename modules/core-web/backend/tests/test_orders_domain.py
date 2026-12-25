@@ -111,12 +111,17 @@ def test_m2_migration_compiles_postgresql_ddl() -> None:
     )
     with Operations.context(context):
         migration.upgrade()
+        importlib.import_module("da_core.migrations.versions.0003_m3").upgrade()
     ddl = output.getvalue()
     assert "CREATE TABLE da_core.orders" in ddl
     assert "ALTER TABLE da_core.idempotency_keys" in ddl
     assert "immutable_order_number_registry" in ddl
     assert "order_number_identity_fk" in ddl
     assert "jsonb_build_object" in ddl
+    assert "CREATE TABLE da_core.workflow_versions" in ddl
+    assert "workflow_version_immutable" in ddl
+    assert "stage_dependency_source" in ddl
+    assert "order_version_fk" in ddl
     for table in metadata.sorted_tables:
         str(CreateTable(table).compile(dialect=postgresql.dialect()))
 

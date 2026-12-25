@@ -50,7 +50,7 @@ def validate_response(doc: dict[str, Any], path: str, method: str, status: int, 
 def test_order_route_contract_and_scoped_service_identity(
     contract: dict[str, Any], tmp_path: Path
 ) -> None:
-    assert contract["info"]["version"] == "0.2.0"
+    assert contract["info"]["version"] == "0.3.0"
     # In-process schema only: production docs and OpenAPI URLs stay disabled.
     routes = {
         (path, method)
@@ -66,6 +66,21 @@ def test_order_route_contract_and_scoped_service_identity(
         "/api/v1/orders/{id}/history": {"get"},
         "/api/v1/orders/numbering-settings": {"get", "patch"},
         "/api/v1/workflows/{id}/field-definitions": {"get", "put"},
+        "/api/v1/workflows": {"get", "post"},
+        "/api/v1/workflows/{id}": {"get", "patch"},
+        "/api/v1/workflows/{id}/archive": {"post"},
+        "/api/v1/workflows/{id}/publish": {"post"},
+        "/api/v1/workflows/{id}/versions": {"get"},
+        "/api/v1/workflows/{id}/versions/{versionId}": {"get"},
+        "/api/v1/orders/{id}/workflow": {"put"},
+        "/api/v1/orders/{id}/stages": {"get", "put"},
+        "/api/v1/orders/{id}/stage": {"post"},
+        "/api/v1/orders/{id}/transitions": {"post"},
+        "/api/v1/orders/{id}/stages/{stageId}/transitions": {"post"},
+        "/api/v1/orders/{id}/stages/{stageId}/assignment": {"put"},
+        "/api/v1/orders/{id}/stages/{stageId}/assignment/actions": {"post"},
+        "/api/v1/orders/{id}/stages/{stageId}/deadline": {"patch"},
+        "/api/v1/orders/{id}/corrections": {"post"},
         "/internal/v1/orders/{id}/access/{userId}": {"get"},
     }
     for path, methods in required.items():

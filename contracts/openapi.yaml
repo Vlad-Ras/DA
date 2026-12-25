@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: DA API
-  version: 0.2.0
+  version: 0.3.0
   description: 'Единый проект REST-контракта для согласования командой DA по ТЗ 1.0; язык и стек реализации
     модулей свободны. A — заказы и web, B — файлы, D — идентификация и администрирование, C — desktop-клиент
     потребляет те же API. Все идентификаторы UUID, даты ISO 8601 UTC (Z), размеры в байтах int64. Все
@@ -409,8 +409,8 @@ paths:
       tags:
       - A
       description: Новый черновик с новым номером. Пользователь выбирает поля; прежние история, согласования
-        и процесс не переносятся. Материалы не копируются до реализации согласованного явного действия M5.
-        Участники копируются только с подтверждёнными D идентичностями и правом orders.participants.manage.
+        и процесс не переносятся. Материалы не копируются до реализации согласованного явного действия
+        M5. Участники копируются только с подтверждёнными D идентичностями и правом orders.participants.manage.
       parameters:
       - $ref: '#/components/parameters/ResourceId'
       - $ref: '#/components/parameters/IdempotencyKey'
@@ -642,6 +642,7 @@ paths:
       parameters:
       - $ref: '#/components/parameters/ResourceId'
       - $ref: '#/components/parameters/IfMatch'
+      - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
         required: true
         content:
@@ -1016,9 +1017,10 @@ paths:
       operationId: replaceParticipants
       tags:
       - A
-      description: Атомарная замена связей заказа. kind должен совпадать с типом аккаунта; явно назначенный administrator учитывается как employee без автоматического доступа. Изменение прав
-        отражается немедленно. Замена допускает не более одного основного клиента. Идентификаторы и kind
-        проверяет D через доверенный служебный контур; email не является основанием связи.
+      description: Атомарная замена связей заказа. kind должен совпадать с типом аккаунта; явно назначенный
+        administrator учитывается как employee без автоматического доступа. Изменение прав отражается
+        немедленно. Замена допускает не более одного основного клиента. Идентификаторы и kind проверяет
+        D через доверенный служебный контур; email не является основанием связи.
       responses:
         '200':
           description: Успешно
@@ -1088,7 +1090,7 @@ paths:
                   data:
                     type: array
                     items:
-                      $ref: '#/components/schemas/Stage'
+                      $ref: '#/components/schemas/OrderStage'
                   totalItems:
                     type: integer
                     format: int64
@@ -1138,8 +1140,9 @@ paths:
       operationId: replaceStages
       tags:
       - A
-      description: Только внутренний пользователь. Атомарная замена этапов; ссылки на исторические этапы
-        сохраняются. Нельзя исключить текущий этап без отдельного перехода.
+      description: Атомарная замена активного снимка процесса, прежние этапы и история сохраняются. Нельзя
+        удалять защищённый, начатый или завершённый этап; изменение зависимостей учитывает пересмотр затронутых
+        стадий.
       responses:
         '200':
           description: Успешно
@@ -1148,7 +1151,7 @@ paths:
               schema:
                 type: array
                 items:
-                  $ref: '#/components/schemas/Stage'
+                  $ref: '#/components/schemas/OrderStage'
           headers:
             ETag:
               description: Сильный ETag ресурса (кавычки входят в значение).
@@ -1181,6 +1184,7 @@ paths:
       parameters:
       - $ref: '#/components/parameters/ResourceId'
       - $ref: '#/components/parameters/IfMatch'
+      - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
         required: true
         content:
@@ -1196,44 +1200,17 @@ paths:
       operationId: changeStage
       tags:
       - A
-      description: Только внутренний пользователь. Проверка принадлежности этапа заказу, изменение текущего
-        этапа и запись истории атомарно.
+      description: Устаревший указатель текущего этапа больше не является операцией перехода. Сервер возвращает
+        410; использовать /stages/{stageId}/transitions с явным действием.
       responses:
-        '200':
-          description: Успешно
+        '410':
+          description: Устаревший указатель этапа отключён, использовать явное действие.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Order'
-          headers:
-            ETag:
-              description: Сильный ETag ресурса (кавычки входят в значение).
-              schema:
-                type: string
-        '400':
-          $ref: '#/components/responses/Error400'
-        '500':
-          $ref: '#/components/responses/Error500'
-        '503':
-          $ref: '#/components/responses/Error503'
+                $ref: '#/components/schemas/Error'
         default:
           $ref: '#/components/responses/ApiError'
-        '401':
-          $ref: '#/components/responses/Error401'
-        '429':
-          $ref: '#/components/responses/Error429'
-        '403':
-          $ref: '#/components/responses/Error403'
-        '404':
-          $ref: '#/components/responses/Error404'
-        '409':
-          $ref: '#/components/responses/Error409'
-        '422':
-          $ref: '#/components/responses/Error422'
-        '412':
-          $ref: '#/components/responses/Error412'
-        '428':
-          $ref: '#/components/responses/Error428'
       parameters:
       - $ref: '#/components/parameters/ResourceId'
       - $ref: '#/components/parameters/IdempotencyKey'
@@ -1251,6 +1228,7 @@ paths:
               required:
               - stageId
       x-required-permission: orders.stages.manage
+      deprecated: true
   /api/v1/uploads:
     post:
       operationId: createUpload
@@ -2891,11 +2869,11 @@ paths:
       tags:
       - D
       description: Владелец D. Только проверенная служебная идентичность A (core-web); токен A→D не является
-        пользовательской сессией. Принимает неизменяемый факт ранее выполненной транзакции с исходным actorId,
-        occurredAt UTC и correlationId. Не переавторизует уже совершённое действие при истечении/отзыве
+        пользовательской сессией. Принимает неизменяемый факт ранее выполненной транзакции с исходным
+        actorId, occurredAt UTC и correlationId. Не переавторизует уже совершённое действие при истечении/отзыве
         сессии. D определяет service по проверенному служебному секрету, хранит исходное событие и дедуплицирует
-        по (service,eventId). Повтор идентичного события — прежняя квитанция 200; другой payload с тем же
-        eventId — 409. Отказ/недоступность — 403/503; A оставляет событие в outbox.
+        по (service,eventId). Повтор идентичного события — прежняя квитанция 200; другой payload с тем
+        же eventId — 409. Отказ/недоступность — 403/503; A оставляет событие в outbox.
       security:
       - aServiceAuth: []
       requestBody:
@@ -3097,11 +3075,11 @@ paths:
       - A
       security:
       - dServiceAuth: []
-      description: Только назначенная доверенная служба D, отдельная служебная проверка не вызывает D обратно.
-        A возвращает актуальные связи пользователя с заказом (включая основной clientId, partnerIds, assigneeIds
-        и явно заданных участников) из авторитетного состояния. Если заказа нет — 404; если связь отсутствует
-        — kinds пуст. Никаких внутренних данных заказа. Только отдельная проверенная идентичность D→A; общий
-        секрет прочих модулей для этой операции недостаточен.
+      description: Только назначенная доверенная служба D, отдельная служебная проверка не вызывает D
+        обратно. A возвращает актуальные связи пользователя с заказом (включая основной clientId, partnerIds,
+        assigneeIds и явно заданных участников) из авторитетного состояния. Если заказа нет — 404; если
+        связь отсутствует — kinds пуст. Никаких внутренних данных заказа. Только отдельная проверенная
+        идентичность D→A; общий секрет прочих модулей для этой операции недостаточен.
       parameters:
       - $ref: '#/components/parameters/ResourceId'
       - $ref: '#/components/parameters/UserId'
@@ -3214,6 +3192,569 @@ paths:
           $ref: '#/components/responses/Error500'
         '503':
           $ref: '#/components/responses/Error503'
+  /api/v1/workflows/{id}/publish:
+    post:
+      operationId: publishWorkflow
+      tags:
+      - A
+      description: Публикация неизменяемого снимка DAG и типизированных полей; ETag шаблона, повтор возвращает
+        ту же версию.
+      responses:
+        '201':
+          description: Успешно
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WorkflowVersion'
+          headers:
+            ETag:
+              description: Сильный ETag заказа или шаблона
+              schema:
+                type: string
+            Location:
+              schema:
+                type: string
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '428':
+          $ref: '#/components/responses/Error428'
+      parameters:
+      - $ref: '#/components/parameters/ResourceId'
+      - $ref: '#/components/parameters/IfMatch'
+      - $ref: '#/components/parameters/IdempotencyKey'
+      x-required-permission: workflows.write
+  /api/v1/workflows/{id}/versions:
+    get:
+      operationId: listWorkflowVersions
+      tags:
+      - A
+      description: История опубликованных снимков; только внутренние пользователи.
+      responses:
+        '200':
+          description: Успешно
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/WorkflowVersion'
+                  totalItems:
+                    type: integer
+                    format: int64
+                    minimum: 0
+                  page:
+                    type: integer
+                    format: int64
+                    minimum: 1
+                  pageSize:
+                    type: integer
+                    format: int64
+                    minimum: 1
+                    maximum: 100
+                required:
+                - data
+                - totalItems
+                - page
+                - pageSize
+                additionalProperties: false
+          headers:
+            ETag:
+              description: Сильный ETag заказа или шаблона
+              schema:
+                type: string
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+      parameters:
+      - $ref: '#/components/parameters/ResourceId'
+      - $ref: '#/components/parameters/Page'
+      - $ref: '#/components/parameters/PageSize'
+      x-required-permission: workflows.read
+  /api/v1/workflows/{id}/versions/{versionId}:
+    get:
+      operationId: getWorkflowVersion
+      tags:
+      - A
+      description: Неизменяемый снимок; принадлежность версии шаблону обязательна.
+      responses:
+        '200':
+          description: Успешно
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WorkflowVersion'
+          headers:
+            ETag:
+              description: Сильный ETag заказа или шаблона
+              schema:
+                type: string
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+      parameters:
+      - $ref: '#/components/parameters/ResourceId'
+      - name: versionId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      x-required-permission: workflows.read
+  /api/v1/orders/{id}/workflow:
+    put:
+      operationId: applyWorkflowVersion
+      tags:
+      - A
+      description: Явное назначение опубликованной версии черновику с копией графа и полей, не меняет
+        чужие заказы; история сохраняется. Изменения рабочего процесса — отдельный PUT stages.
+      responses:
+        '200':
+          description: Успешно
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Order'
+          headers:
+            ETag:
+              description: Сильный ETag заказа или шаблона
+              schema:
+                type: string
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '428':
+          $ref: '#/components/responses/Error428'
+      parameters:
+      - $ref: '#/components/parameters/ResourceId'
+      - $ref: '#/components/parameters/IfMatch'
+      - $ref: '#/components/parameters/IdempotencyKey'
+      x-required-permission: orders.stages.manage
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/VersionSelection'
+  /api/v1/orders/{id}/transitions:
+    post:
+      operationId: transitionOrder
+      tags:
+      - A
+      description: 'Матрица x-order-transitions. reopen: отдельное право orders.defect.manage, обязательная
+        причина и stageId; прежняя выдача сохраняется. Блокировка отдельна от состояния, запрещает бизнес-записи.'
+      responses:
+        '200':
+          description: Успешно
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Order'
+          headers:
+            ETag:
+              description: Сильный ETag заказа или шаблона
+              schema:
+                type: string
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '428':
+          $ref: '#/components/responses/Error428'
+      parameters:
+      - $ref: '#/components/parameters/ResourceId'
+      - $ref: '#/components/parameters/IfMatch'
+      - $ref: '#/components/parameters/IdempotencyKey'
+      x-required-permission: orders.lifecycle.manage
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OrderTransitionInput'
+      x-action-required-permissions:
+        reopen:
+        - orders.lifecycle.manage
+        - orders.defect.manage
+  /api/v1/orders/{id}/stages/{stageId}/transitions:
+    post:
+      operationId: transitionStage
+      tags:
+      - A
+      description: start/complete — принявший исполнитель; skip/rework — orders.stages.manage и причина;
+        только активный незаблокированный заказ. При rework зависимые этапы пересматриваются, независимые
+        не меняются.
+      responses:
+        '200':
+          description: Успешно
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrderStage'
+          headers:
+            ETag:
+              description: Сильный ETag заказа или шаблона
+              schema:
+                type: string
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '428':
+          $ref: '#/components/responses/Error428'
+      parameters:
+      - $ref: '#/components/parameters/ResourceId'
+      - name: stageId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - $ref: '#/components/parameters/IfMatch'
+      - $ref: '#/components/parameters/IdempotencyKey'
+      x-required-permission: orders.stages.execute
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/StageTransitionInput'
+      x-action-required-permissions:
+        start:
+        - orders.stages.execute
+        complete:
+        - orders.stages.execute
+        skip:
+        - orders.stages.manage
+        rework:
+        - orders.stages.manage
+  /api/v1/orders/{id}/stages/{stageId}/assignment:
+    put:
+      operationId: assignStage
+      tags:
+      - A
+      description: Назначение или переназначение подтверждённого D сотрудника с доступом к заказу; сбрасывает
+        принятие.
+      responses:
+        '200':
+          description: Успешно
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrderStage'
+          headers:
+            ETag:
+              description: Сильный ETag заказа или шаблона
+              schema:
+                type: string
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '428':
+          $ref: '#/components/responses/Error428'
+      parameters:
+      - $ref: '#/components/parameters/ResourceId'
+      - name: stageId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - $ref: '#/components/parameters/IfMatch'
+      - $ref: '#/components/parameters/IdempotencyKey'
+      x-required-permission: orders.stages.assign
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/StageAssignmentInput'
+  /api/v1/orders/{id}/stages/{stageId}/assignment/actions:
+    post:
+      operationId: actOnStageAssignment
+      tags:
+      - A
+      description: accept/refuse — только назначенный сотрудник; claim — свободный ready этап, подтверждённый
+        сотрудник, зависимости выполнены, атомарное принятое назначение.
+      responses:
+        '200':
+          description: Успешно
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrderStage'
+          headers:
+            ETag:
+              description: Сильный ETag заказа или шаблона
+              schema:
+                type: string
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '428':
+          $ref: '#/components/responses/Error428'
+      parameters:
+      - $ref: '#/components/parameters/ResourceId'
+      - name: stageId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - $ref: '#/components/parameters/IfMatch'
+      - $ref: '#/components/parameters/IdempotencyKey'
+      x-required-permission: orders.stages.execute
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/StageAssignmentAction'
+  /api/v1/orders/{id}/stages/{stageId}/deadline:
+    patch:
+      operationId: updateStageDeadline
+      tags:
+      - A
+      description: Изменение срока этапа с историей; время UTC, дата отдельна.
+      responses:
+        '200':
+          description: Успешно
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrderStage'
+          headers:
+            ETag:
+              description: Сильный ETag заказа или шаблона
+              schema:
+                type: string
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '428':
+          $ref: '#/components/responses/Error428'
+      parameters:
+      - $ref: '#/components/parameters/ResourceId'
+      - name: stageId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - $ref: '#/components/parameters/IfMatch'
+      - $ref: '#/components/parameters/IdempotencyKey'
+      x-required-permission: orders.stages.manage
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/StageDeadlineInput'
+  /api/v1/orders/{id}/corrections:
+    post:
+      operationId: createCorrectionOrder
+      tags:
+      - A
+      description: Новый связанный черновик с новым номером из выданного заказа; нужна причина, также
+        orders.write; без наследования материалов/согласований. Старая выдача остаётся в истории.
+      responses:
+        '201':
+          description: Успешно
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Order'
+          headers:
+            ETag:
+              description: Сильный ETag заказа или шаблона
+              schema:
+                type: string
+            Location:
+              schema:
+                type: string
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '428':
+          $ref: '#/components/responses/Error428'
+      parameters:
+      - $ref: '#/components/parameters/ResourceId'
+      - $ref: '#/components/parameters/IfMatch'
+      - $ref: '#/components/parameters/IdempotencyKey'
+      x-required-permission: orders.defect.manage
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CorrectionInput'
 components:
   securitySchemes:
     bearerAuth:
@@ -3314,8 +3855,8 @@ components:
         confirmRequired:
           type: boolean
           default: false
-          description: Проверить обязательные значения при явном сохранении. Автосохранение черновика не требует
-            заполнения всех обязательных полей.
+          description: Проверить обязательные значения при явном сохранении. Автосохранение черновика
+            не требует заполнения всех обязательных полей.
       required:
       - title
       additionalProperties: false
@@ -3380,6 +3921,7 @@ components:
           type: string
           format: uuid
           nullable: true
+          description: 'Совместимое представление: единственный in_progress этап, иначе null.'
         workflowVersionId:
           type: string
           format: uuid
@@ -3391,13 +3933,15 @@ components:
           format: date
           nullable: true
         state:
-          type: string
-          enum:
-          - draft
+          $ref: '#/components/schemas/OrderState'
         characteristics:
           type: array
           items:
             $ref: '#/components/schemas/OrderCharacteristic'
+        blocked:
+          type: boolean
+        overdue:
+          type: boolean
       additionalProperties: false
       required:
       - number
@@ -3417,6 +3961,8 @@ components:
       - deadlineDate
       - state
       - characteristics
+      - blocked
+      - overdue
     ExternalOrder:
       type: object
       properties:
@@ -3479,11 +4025,37 @@ components:
           type: integer
           format: int64
           minimum: 0
+        required:
+          type: boolean
+          default: true
+        readiness:
+          type: array
+          items:
+            type: string
+            enum:
+            - manual
+            - materials
+            - approvals
+          uniqueItems: true
+          minItems: 1
+          description: materials/approvals недоступны до интеграции M5; завершение не подтверждается без
+            проверки.
+        dependsOnPositions:
+          type: array
+          items:
+            type: integer
+            minimum: 0
+          uniqueItems: true
+          description: Позиции внутри одного снимка. Отсутствие — последовательный legacy процесс; []
+            — независимый этап. Циклы запрещены.
       required:
       - id
       - name
       - externalStatus
       - position
+      - required
+      - readiness
+      - dependsOnPositions
       additionalProperties: false
     WorkflowInput:
       type: object
@@ -4181,6 +4753,29 @@ components:
           type: integer
           format: int64
           minimum: 0
+        required:
+          type: boolean
+          default: true
+        readiness:
+          type: array
+          items:
+            type: string
+            enum:
+            - manual
+            - materials
+            - approvals
+          uniqueItems: true
+          minItems: 1
+          description: materials/approvals недоступны до интеграции M5; завершение не подтверждается без
+            проверки.
+        dependsOnPositions:
+          type: array
+          items:
+            type: integer
+            minimum: 0
+          uniqueItems: true
+          description: Позиции внутри одного снимка. Отсутствие — последовательный legacy процесс; []
+            — независимый этап. Циклы запрещены.
       additionalProperties: false
       required:
       - name
@@ -4217,6 +4812,10 @@ components:
       - backups.manage
       - orders.delete
       - orders.numbering.manage
+      - orders.stages.execute
+      - orders.stages.assign
+      - orders.lifecycle.manage
+      - orders.defect.manage
     CurrentUser:
       type: object
       properties:
@@ -4380,8 +4979,9 @@ components:
           default: false
       additionalProperties: false
       minProperties: 1
-      description: Изменение только перечисленных полей. Номер неизменяем; участие заменяется отдельным PUT
-        participants, процесс назначается отдельной операцией после M3. null очищает соответствующий срок.
+      description: Изменение только перечисленных полей. Номер неизменяем; участие заменяется отдельным
+        PUT participants, процесс назначается отдельной операцией после M3. null очищает соответствующий
+        срок.
     WorkflowPatch:
       type: object
       properties:
@@ -4806,9 +5406,60 @@ components:
           - order.participants.replace
           - order.archive
           - order.delete
+          - order.workflow.apply
+          - order.stages.replace
+          - order.start
+          - order.pause
+          - order.resume
+          - order.complete
+          - order.deliver
+          - order.cancel
+          - order.reopen
+          - order.block
+          - order.unblock
+          - stage.start
+          - stage.complete
+          - stage.skip
+          - stage.rework
+          - stage.assign
+          - stage.accept
+          - stage.refuse
+          - stage.claim
+          - stage.deadline.update
+          - order.correction.create
+          - order.correction.link
         correlationId:
           type: string
           format: uuid
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 4000
+        stageId:
+          type: string
+          format: uuid
+        relatedOrderId:
+          type: string
+          format: uuid
+        changes:
+          $ref: '#/components/schemas/ProductionHistoryChanges'
+        stageChanges:
+          type: array
+          items:
+            type: object
+            properties:
+              stageId:
+                type: string
+                format: uuid
+              stageName:
+                type: string
+              changes:
+                $ref: '#/components/schemas/ProductionHistoryChanges'
+            required:
+            - stageId
+            - stageName
+            - changes
+            additionalProperties: false
       additionalProperties: false
       required:
       - id
@@ -4869,8 +5520,8 @@ components:
       - action
       - result
       additionalProperties: false
-      description: Факт из зафиксированной бизнес-транзакции A; секретов, Bearer, содержимого материалов нет.
-        Доверенный источник задаётся scoped token A→D.
+      description: Факт из зафиксированной бизнес-транзакции A; секретов, Bearer, содержимого материалов
+        нет. Доверенный источник задаётся scoped token A→D.
     DeferredAuditReceipt:
       type: object
       properties:
@@ -4903,6 +5554,349 @@ components:
       additionalProperties: false
       description: D подтверждает тот же eventId, автора, исходное время и correlationId; service определяется
         токеном. При повторе auditId не меняется.
+    OrderState:
+      type: string
+      enum:
+      - draft
+      - active
+      - paused
+      - completed
+      - delivered
+      - cancelled
+    StageState:
+      type: string
+      enum:
+      - pending
+      - ready
+      - in_progress
+      - completed
+      - skipped
+    WorkflowVersion:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        workflowId:
+          type: string
+          format: uuid
+        version:
+          type: integer
+          format: int64
+          minimum: 1
+        draftRevision:
+          type: integer
+          format: int64
+          minimum: 1
+        name:
+          type: string
+          minLength: 1
+          maxLength: 128
+        publishedAt:
+          type: string
+          format: date-time
+        publishedBy:
+          type: string
+          format: uuid
+        stages:
+          type: array
+          items:
+            $ref: '#/components/schemas/Stage'
+          minItems: 1
+        fieldDefinitions:
+          type: array
+          items:
+            $ref: '#/components/schemas/OrderFieldDefinition'
+      required:
+      - id
+      - workflowId
+      - version
+      - draftRevision
+      - name
+      - publishedAt
+      - publishedBy
+      - stages
+      - fieldDefinitions
+      additionalProperties: false
+    VersionSelection:
+      type: object
+      properties:
+        workflowId:
+          type: string
+          format: uuid
+        versionId:
+          type: string
+          format: uuid
+      required:
+      - workflowId
+      - versionId
+      additionalProperties: false
+    OrderTransitionInput:
+      type: object
+      properties:
+        action:
+          type: string
+          enum:
+          - start
+          - pause
+          - resume
+          - complete
+          - deliver
+          - cancel
+          - reopen
+          - block
+          - unblock
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 4000
+        stageId:
+          type: string
+          format: uuid
+      required:
+      - action
+      additionalProperties: false
+    StageTransitionInput:
+      type: object
+      properties:
+        action:
+          type: string
+          enum:
+          - start
+          - complete
+          - skip
+          - rework
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 4000
+      required:
+      - action
+      additionalProperties: false
+    StageAssignmentInput:
+      type: object
+      properties:
+        userId:
+          type: string
+          format: uuid
+      required:
+      - userId
+      additionalProperties: false
+    StageAssignmentAction:
+      type: object
+      properties:
+        action:
+          type: string
+          enum:
+          - accept
+          - refuse
+          - claim
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 4000
+      required:
+      - action
+      additionalProperties: false
+    StageDeadlineInput:
+      type: object
+      properties:
+        deadline:
+          type: string
+          format: date-time
+          nullable: true
+        deadlineDate:
+          type: string
+          format: date
+          nullable: true
+      required: []
+      additionalProperties: false
+      description: Ровно один вид срока, null очищает; пауза не меняет срок. ISO8601 UTC либо локальная
+        календарная дата.
+      minProperties: 1
+    OrderStage:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+          minLength: 1
+          maxLength: 128
+        externalStatus:
+          type: string
+          minLength: 1
+          maxLength: 128
+        position:
+          type: integer
+          format: int64
+          minimum: 0
+        required:
+          type: boolean
+          default: true
+        readiness:
+          type: array
+          items:
+            type: string
+            enum:
+            - manual
+            - materials
+            - approvals
+          uniqueItems: true
+          minItems: 1
+          description: materials/approvals недоступны до интеграции M5; завершение не подтверждается без
+            проверки.
+        dependsOnPositions:
+          type: array
+          items:
+            type: integer
+            minimum: 0
+          uniqueItems: true
+          description: Позиции внутри одного снимка. Отсутствие — последовательный legacy процесс; []
+            — независимый этап. Циклы запрещены.
+        state:
+          $ref: '#/components/schemas/StageState'
+        assigneeId:
+          type: string
+          format: uuid
+          nullable: true
+        accepted:
+          type: boolean
+        deadline:
+          type: string
+          format: date-time
+          nullable: true
+        deadlineDate:
+          type: string
+          format: date
+          nullable: true
+        overdue:
+          type: boolean
+        needsReview:
+          type: boolean
+      required:
+      - id
+      - name
+      - externalStatus
+      - position
+      - required
+      - readiness
+      - dependsOnPositions
+      - state
+      - assigneeId
+      - accepted
+      - deadline
+      - deadlineDate
+      - overdue
+      - needsReview
+      additionalProperties: false
+    CorrectionInput:
+      type: object
+      properties:
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 4000
+        title:
+          type: string
+          minLength: 1
+          maxLength: 256
+      required:
+      - reason
+      - title
+      additionalProperties: false
+    ProductionHistoryChanges:
+      type: object
+      properties:
+        state:
+          type: object
+          properties:
+            before:
+              type: string
+              nullable: true
+            after:
+              type: string
+              nullable: true
+          required:
+          - before
+          - after
+          additionalProperties: false
+        deadline:
+          type: object
+          properties:
+            before:
+              type: string
+              format: date-time
+              nullable: true
+            after:
+              type: string
+              format: date-time
+              nullable: true
+          required:
+          - before
+          - after
+          additionalProperties: false
+        deadlineDate:
+          type: object
+          properties:
+            before:
+              type: string
+              format: date
+              nullable: true
+            after:
+              type: string
+              format: date
+              nullable: true
+          required:
+          - before
+          - after
+          additionalProperties: false
+        blockedAt:
+          type: object
+          properties:
+            before:
+              type: string
+              format: date-time
+              nullable: true
+            after:
+              type: string
+              format: date-time
+              nullable: true
+          required:
+          - before
+          - after
+          additionalProperties: false
+        assigneeId:
+          type: object
+          properties:
+            before:
+              type: string
+              format: uuid
+              nullable: true
+            after:
+              type: string
+              format: uuid
+              nullable: true
+          required:
+          - before
+          - after
+          additionalProperties: false
+        accepted:
+          type: object
+          properties:
+            before:
+              type: boolean
+              nullable: true
+            after:
+              type: boolean
+              nullable: true
+          required:
+          - before
+          - after
+          additionalProperties: false
+      required: []
+      additionalProperties: false
   responses:
     Error400:
       description: Некорректный запрос
@@ -5260,3 +6254,29 @@ tags:
   description: Идентификация, доступ, настройки и аудит
 - name: Service
   description: Проверка готовности сервиса
+x-order-transitions:
+  draft:
+    start: active
+    cancel: cancelled
+  active:
+    pause: paused
+    complete: completed
+    cancel: cancelled
+  paused:
+    resume: active
+    cancel: cancelled
+  completed:
+    deliver: delivered
+  delivered:
+    reopen: active
+x-stage-transitions:
+  pending:
+    dependenciesSatisfied: ready
+    skip: skipped
+  ready:
+    start: in_progress
+    skip: skipped
+  in_progress:
+    complete: completed
+  completed:
+    rework: ready
