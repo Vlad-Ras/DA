@@ -134,7 +134,7 @@ def local_db(postgres: dict[str, str], monkeypatch: pytest.MonkeyPatch) -> dict[
     for k, v in postgres.items():
         monkeypatch.setenv(k, v)
     monkeypatch.setenv("DA_AUTH_URL", "http://admin-security:8080")
-    monkeypatch.setenv("DA_INTERNAL_TOKEN", "ci-service-token-not-production")
+    monkeypatch.setenv("DA_A_TO_D_TOKEN", "ci-service-token-not-production")
     return postgres
 
 
@@ -192,7 +192,9 @@ def request_headers(key: str = "fixture-create-0001") -> dict[str, str]:
 def test_commit_replay_read_history_outbox(local_db: dict[str, str], tmp_path: Path) -> None:
     (tmp_path / "assets").mkdir()
     (tmp_path / "index.html").write_text("<html>DA</html>")
-    with TestClient(create_app(tmp_path, auth_transport=auth_transport())) as client:
+    with TestClient(
+        create_app(tmp_path, run_outbox_worker=False, auth_transport=auth_transport())
+    ) as client:
         assert client.get("/health").json() == {"status": "ok"}
         response = client.post("/api/v1/workflows", json=PAYLOAD, headers=request_headers())
         assert response.status_code == 201, response.text
@@ -244,7 +246,9 @@ def test_commit_replay_read_history_outbox(local_db: dict[str, str], tmp_path: P
             local_db, "DELETE FROM da_core.workflow_history WHERE workflow_id=$1", UUID(workflow_id)
         )
     # Replay is not an authorization bypass after the user is revoked.
-    with TestClient(create_app(tmp_path, auth_transport=auth_transport(revoked=True))) as client:
+    with TestClient(
+        create_app(tmp_path, run_outbox_worker=False, auth_transport=auth_transport(revoked=True))
+    ) as client:
         assert (
             client.post("/api/v1/workflows", json=PAYLOAD, headers=request_headers()).status_code
             == 403
@@ -271,7 +275,7 @@ def test_inflight_conflict(local_db: dict[str, str], tmp_path: Path) -> None:
         try:
             async with connection.transaction():
                 await connection.execute("SELECT pg_advisory_xact_lock($1)", lock)
-                app = create_app(tmp_path, auth_transport=auth_transport())
+                app = create_app(tmp_path, run_outbox_worker=False, auth_transport=auth_transport())
                 async with app.router.lifespan_context(app):
                     async with httpx.AsyncClient(
                         transport=httpx.ASGITransport(app=app),
@@ -288,7 +292,9 @@ def test_inflight_conflict(local_db: dict[str, str], tmp_path: Path) -> None:
             await connection.close()
 
     asyncio.run(hold_and_request())
-    with TestClient(create_app(tmp_path, auth_transport=auth_transport())) as client:
+    with TestClient(
+        create_app(tmp_path, run_outbox_worker=False, auth_transport=auth_transport())
+    ) as client:
         assert (
             client.post("/api/v1/workflows", json=PAYLOAD, headers=request_headers(key)).status_code
             == 201
@@ -322,7 +328,9 @@ def test_rollback_all_writes_if_outbox_fails(local_db: dict[str, str], tmp_path:
         owner=True,
     )
     try:
-        with TestClient(create_app(tmp_path, auth_transport=auth_transport())) as client:
+        with TestClient(
+            create_app(tmp_path, run_outbox_worker=False, auth_transport=auth_transport())
+        ) as client:
             response = client.post(
                 "/api/v1/workflows",
                 json=PAYLOAD,
@@ -349,7 +357,7 @@ def test_concurrent_retries_only_persist_one_workflow(
     keyhash = hashlib.sha256(key.encode()).hexdigest()
 
     async def concurrent_requests() -> None:
-        app = create_app(tmp_path, auth_transport=auth_transport())
+        app = create_app(tmp_path, run_outbox_worker=False, auth_transport=auth_transport())
         async with app.router.lifespan_context(app):
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=app),
@@ -389,3 +397,870 @@ def test_concurrent_retries_only_persist_one_workflow(
         )
         == 1
     )
+
+
+def test_m2_atomic_numbers_and_retry(local_db: dict[str, str]) -> None:
+    from datetime import UTC, datetime
+    from uuid import UUID
+    from zoneinfo import ZoneInfo
+
+    from da_core.db import runtime_engine
+    from da_core.errors import ApiFailure
+    from da_core.order_service import OrderService
+    from da_core.orders_domain import Actor, OrderDraft
+
+    actor = Actor(
+        uuid4(),
+        "employee",
+        frozenset(
+            {
+                "orders.read",
+                "orders.write",
+                "orders.internal.read",
+            }
+        ),
+    )
+
+    async def scenario() -> None:
+        engine = runtime_engine()
+        assert engine is not None
+        try:
+            service = OrderService(
+                engine, ZoneInfo("Europe/Moscow"), lambda: datetime(2030, 3, 10, tzinfo=UTC)
+            )
+            draft = OrderDraft(title="Конкурентный заказ")
+            results = await asyncio.gather(
+                *[
+                    service.create(actor, f"m2-concurrent-{i:04d}", draft, uuid4())
+                    for i in range(10)
+                ]
+            )
+            assert len({order.data["number"] for order in results}) == 10
+            assert len({order.data["id"] for order in results}) == 10
+            repeated = await service.create(actor, "m2-concurrent-0000", draft, uuid4())
+            assert repeated == results[0]
+            with pytest.raises(ApiFailure) as conflicting:
+                await service.create(
+                    actor, "m2-concurrent-0000", OrderDraft(title="Другое"), uuid4()
+                )
+            assert conflicting.value.status == 422
+            with pytest.raises(ApiFailure) as revoked:
+                await service.create(
+                    Actor(actor.id, "employee", frozenset()), "m2-concurrent-0000", draft, uuid4()
+                )
+            assert revoked.value.status == 403
+            saved = await query(
+                local_db,
+                "SELECT count(*) FROM da_core.order_history WHERE order_id=$1",
+                UUID(repeated.data["id"]),
+            )
+            assert saved[0][0] == 1
+        finally:
+            await engine.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_m2_fields_optimistic_edit_visibility_copy_archive_delete(local_db: dict[str, str]) -> None:
+    from datetime import date
+    from uuid import UUID
+    from zoneinfo import ZoneInfo
+
+    from da_core.db import runtime_engine
+    from da_core.errors import ApiFailure
+    from da_core.order_service import OrderService
+    from da_core.orders_domain import (
+        Actor,
+        CopySelection,
+        FieldDefinition,
+        OrderDraft,
+        OrderPatch,
+        OrderSearch,
+        VerifiedParty,
+    )
+
+    employee = Actor(
+        uuid4(),
+        "employee",
+        frozenset(
+            {
+                "orders.read",
+                "orders.write",
+                "orders.internal.read",
+                "orders.archive",
+                "orders.delete",
+                "orders.participants.manage",
+            }
+        ),
+    )
+    customer = Actor(uuid4(), "client", frozenset({"orders.read", "orders.internal.read"}))
+    other = Actor(uuid4(), "administrator", employee.permissions)
+    field = FieldDefinition(
+        name="Тираж", kind="integer", required=True, visible_to={"internal", "client"}
+    )
+    internal = FieldDefinition(name="Служебное поле", kind="text")
+
+    async def scenario() -> None:
+        engine = runtime_engine()
+        assert engine is not None
+        try:
+            service = OrderService(engine, ZoneInfo("Europe/Moscow"))
+            draft = OrderDraft(
+                title="Отдельный заказ M2",
+                description="Только сотрудникам",
+                deadline_date=date(2027, 1, 15),
+            )
+            created = await service.create(
+                employee,
+                "m2-details-create-01",
+                draft,
+                uuid4(),
+                definitions=[field, internal],
+                values={field.id: 150, internal.id: "Секрет"},
+                verified_parties=[VerifiedParty(customer.id, "client")],
+                confirm_required=True,
+            )
+            order_id = UUID(created.data["id"])
+            external = await service.get(customer, order_id)
+            assert "description" not in external.data
+            assert "clientId" not in external.data
+            assert len(external.data["characteristics"]) == 1
+            assert external.data["characteristics"][0]["value"] == 150
+            assert "visible_to" not in external.data["characteristics"][0]["definition"]
+            with pytest.raises(ApiFailure) as hidden:
+                await service.get(other, order_id)
+            assert hidden.value.status == 404
+            assert (await service.list(other, OrderSearch(q="Отдельный")))["totalItems"] == 0
+            assert (await service.list(customer, OrderSearch(q="Отдельный")))["totalItems"] == 1
+            assert (await service.list(customer, OrderSearch(q="Только сотрудникам")))[
+                "totalItems"
+            ] == 0
+            with pytest.raises(ApiFailure) as forbidden_filter:
+                await service.list(customer, OrderSearch(assignee_id=employee.id))
+            assert forbidden_filter.value.status == 403
+            with pytest.raises(ApiFailure) as missing:
+                await service.patch(
+                    employee,
+                    order_id,
+                    "m2-details-patch-000",
+                    None,
+                    OrderPatch(title="Новое"),
+                    uuid4(),
+                )
+            assert missing.value.status == 428
+            patched = await service.patch(
+                employee,
+                order_id,
+                "m2-details-patch-001",
+                created.etag,
+                OrderPatch(title="Новое", deadline_date=None),
+                uuid4(),
+                values={field.id: 200},
+                confirm_required=True,
+            )
+            assert patched.data["number"] == created.data["number"]
+            assert patched.data["deadlineDate"] is None
+            assert patched.etag != created.etag
+            with pytest.raises(ApiFailure) as stale:
+                await service.patch(
+                    employee,
+                    order_id,
+                    "m2-details-patch-002",
+                    created.etag,
+                    OrderPatch(title="Старая редакция"),
+                    uuid4(),
+                )
+            assert stale.value.status == 412
+            assert (await service.get(employee, order_id)).data["title"] == "Новое"
+            replay = await service.patch(
+                employee,
+                order_id,
+                "m2-details-patch-001",
+                created.etag,
+                OrderPatch(title="Новое", deadline_date=None),
+                uuid4(),
+                values={field.id: 200},
+                confirm_required=True,
+            )
+            assert replay == patched
+            copied = await service.copy(
+                employee,
+                order_id,
+                "m2-details-copy-0001",
+                CopySelection(fields={"title", "characteristics"}),
+                uuid4(),
+            )
+            copy_id = UUID(copied.data["id"])
+            assert copied.data["number"] != created.data["number"]
+            assert copied.data["clientId"] is None
+            assert copied.data["description"] == ""
+            assert copied.data["workflowId"] is None
+            assert len(copied.data["characteristics"]) == 2
+            assert copied.data["characteristics"][0]["definition"]["id"] != str(field.id)
+            assert (
+                await query(
+                    local_db,
+                    "SELECT count(*) FROM da_core.order_history WHERE order_id=$1",
+                    copy_id,
+                )
+            )[0][0] == 1
+            with pytest.raises(ApiFailure) as protected:
+                await service.lifecycle(
+                    employee, order_id, "m2-details-delete-001", patched.etag, uuid4(), remove=True
+                )
+            assert protected.value.status == 409
+            revoked = await service.patch(
+                employee,
+                order_id,
+                "m2-details-revoke-01",
+                patched.etag,
+                OrderPatch(),
+                uuid4(),
+                verified_parties=[],
+            )
+            with pytest.raises(ApiFailure) as gone:
+                await service.get(customer, order_id)
+            assert gone.value.status == 404
+            archived = await service.lifecycle(
+                employee, order_id, "m2-details-archive-01", revoked.etag, uuid4(), remove=False
+            )
+            assert archived is not None and archived.data["archived"]
+            assert (await service.list(employee, OrderSearch(q="Новое")))["totalItems"] == 1
+            assert (await service.list(employee, OrderSearch(q="Новое", archived=True)))[
+                "totalItems"
+            ] == 1
+            assert (await service.get(employee, order_id)).data["number"] == created.data["number"]
+            assert (
+                await service.lifecycle(
+                    employee, copy_id, "m2-details-delete-002", copied.etag, uuid4(), remove=True
+                )
+                is None
+            )
+            assert (
+                await service.lifecycle(
+                    employee, copy_id, "m2-details-delete-002", copied.etag, uuid4(), remove=True
+                )
+                is None
+            )
+            with pytest.raises(ApiFailure) as deleted:
+                await service.get(employee, copy_id)
+            assert deleted.value.status == 404
+            ledger = await query(
+                local_db,
+                "SELECT number FROM da_core.order_number_registry WHERE order_id=$1",
+                copy_id,
+            )
+            assert ledger[0]["number"] == copied.data["number"]
+            assert (
+                await query(
+                    local_db,
+                    "SELECT count(*) FROM da_core.order_history WHERE order_id=$1",
+                    copy_id,
+                )
+            )[0][0] == 2
+        finally:
+            await engine.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_m2_number_configuration_and_period_switch_no_reuse(local_db: dict[str, str]) -> None:
+    from datetime import UTC, datetime
+    from zoneinfo import ZoneInfo
+
+    from da_core.db import runtime_engine
+    from da_core.errors import ApiFailure
+    from da_core.order_service import OrderService
+    from da_core.orders_domain import Actor, NumberPolicy, OrderDraft
+
+    actor = Actor(
+        uuid4(),
+        "employee",
+        frozenset(
+            {
+                "orders.read",
+                "orders.write",
+                "orders.internal.read",
+                "orders.numbering.manage",
+            }
+        ),
+    )
+
+    async def scenario() -> None:
+        engine = runtime_engine()
+        assert engine is not None
+        try:
+            service = OrderService(
+                engine, ZoneInfo("Europe/Moscow"), lambda: datetime(2031, 1, 1, tzinfo=UTC)
+            )
+            original, rev = await service.read_number_policy(actor)
+            policy = NumberPolicy(prefix="FIXTURE", year=True, month=False, reset="never", width=4)
+            rev2 = await service.configure_numbering(
+                actor, policy, rev, uuid4(), key="m2-policy-update-001"
+            )
+            with pytest.raises(ApiFailure) as stale:
+                await service.configure_numbering(
+                    actor, policy, rev, uuid4(), key="m2-policy-update-002"
+                )
+            assert stale.value.status == 412
+            first = await service.create(
+                actor, "m2-policy-example-01", OrderDraft(title="First"), uuid4()
+            )
+            yearly = policy.model_copy(update={"reset": "year"})
+            rev3 = await service.configure_numbering(
+                actor, yearly, rev2, uuid4(), key="m2-policy-update-003"
+            )
+            second = await service.create(
+                actor, "m2-policy-example-02", OrderDraft(title="Second"), uuid4()
+            )
+            assert first.data["number"] != second.data["number"]
+            assert second.data["number"].startswith("FIXTURE-2031-")
+            await service.configure_numbering(
+                actor, original, rev3, uuid4(), key="m2-policy-update-004"
+            )
+        finally:
+            await engine.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_m2_template_field_definitions_version_snapshot(local_db: dict[str, str]) -> None:
+    from uuid import uuid4
+
+    from da_core.db import runtime_engine
+    from da_core.errors import ApiFailure
+    from da_core.orders_domain import Actor, FieldDefinition
+    from da_core.template_fields import (
+        read_template_fields,
+        replace_template_fields,
+        snapshot_definitions,
+    )
+    from da_core.workflows import WorkflowInput, create_workflow, get_workflow
+
+    actor = Actor(uuid4(), "employee", frozenset({"workflows.read", "workflows.write"}))
+
+    async def scenario() -> None:
+        engine = runtime_engine()
+        assert engine is not None
+        try:
+            workflow, tag = await create_workflow(
+                engine,
+                actor.id,
+                "m2-template-fields-01",
+                WorkflowInput.model_validate(PAYLOAD),
+                uuid4(),
+            )
+            definition = FieldDefinition(name="Тираж", kind="integer", required=True)
+            result = await replace_template_fields(
+                engine,
+                actor,
+                workflow.id,
+                "m2-template-fields-02",
+                tag,
+                [definition],
+                uuid4(),
+            )
+            assert result.tag != tag
+            assert (await get_workflow(engine, workflow.id))[1] == result.tag
+            assert (await read_template_fields(engine, actor, workflow.id)) == result
+            repeated = await replace_template_fields(
+                engine,
+                actor,
+                workflow.id,
+                "m2-template-fields-02",
+                tag,
+                [definition],
+                uuid4(),
+            )
+            assert repeated == result
+            snapshot = snapshot_definitions(result.definitions)
+            assert snapshot[0].id != definition.id
+            assert snapshot[0].template_definition_id == definition.id
+            changed = definition.model_copy(update={"name": "Количество"})
+            await replace_template_fields(
+                engine,
+                actor,
+                workflow.id,
+                "m2-template-fields-03",
+                result.tag,
+                [changed],
+                uuid4(),
+            )
+            assert snapshot[0].name == "Тираж"
+            assert (await read_template_fields(engine, actor, workflow.id)).definitions[
+                0
+            ].name == "Количество"
+            with pytest.raises(ApiFailure) as denied:
+                await read_template_fields(
+                    engine, Actor(uuid4(), "client", actor.permissions), workflow.id
+                )
+            assert denied.value.status == 403
+        finally:
+            await engine.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_m2_real_http_cycle_and_verified_membership(
+    local_db: dict[str, str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import yaml
+    from test_contract import CONTRACT, validate_response
+
+    contract = yaml.safe_load(CONTRACT.read_text(encoding="utf-8"))
+    owner_id, client_id, partner_id, other_id = (str(uuid4()) for _ in range(4))
+    permissions = [
+        "orders.read",
+        "orders.write",
+        "orders.archive",
+        "orders.delete",
+        "orders.internal.read",
+        "orders.history.read",
+        "orders.participants.manage",
+        "orders.numbering.manage",
+        "workflows.read",
+        "workflows.write",
+    ]
+    principals = {
+        "employee": {
+            "id": owner_id,
+            "kind": "employee",
+            "permissions": permissions,
+            "enabled": True,
+        },
+        "customer": {
+            "id": client_id,
+            "kind": "client",
+            "permissions": ["orders.read"],
+            "enabled": True,
+        },
+        "partner": {
+            "id": partner_id,
+            "kind": "partner",
+            "permissions": ["orders.read"],
+            "enabled": True,
+        },
+        "administrator": {
+            "id": other_id,
+            "kind": "administrator",
+            "permissions": permissions,
+            "enabled": True,
+        },
+    }
+    by_id = {p["id"]: p for p in principals.values()}
+    lookups = []
+    monkeypatch.setenv("DA_D_TO_A_TOKEN", "fixture-d-to-a")
+    monkeypatch.setenv("DA_INTERNAL_TOKEN", "legacy-common-fixture")
+
+    def d(request: httpx.Request) -> httpx.Response:
+        if request.url.path.startswith("/internal/v1/users/"):
+            assert request.headers["X-Service-Token"] == "ci-service-token-not-production"
+            assert "Authorization" not in request.headers
+            uid = request.url.path.split("/")[4]
+            lookups.append(uid)
+            p = by_id.get(uid)
+            if p is None:
+                return httpx.Response(404)
+            return httpx.Response(200, json={k: p[k] for k in ("id", "kind", "enabled")})
+        token = request.headers["Authorization"].split()[1]
+        p = principals[token]
+        if request.url.path == "/api/v1/auth/me":
+            return httpx.Response(
+                200,
+                json={
+                    "user": {
+                        "id": p["id"],
+                        "kind": p["kind"],
+                        "enabled": p["enabled"],
+                        "login": "fixture",
+                        "displayName": "Fixture",
+                        "roleIds": [],
+                    },
+                    "permissions": p["permissions"],
+                },
+            )
+        assert request.url.path == "/internal/v1/auth/check"
+        assert request.headers["X-Service-Token"] == "ci-service-token-not-production"
+        message = json.loads(request.content)
+        assert message["objectId"] is None and message["orderId"] is None
+        return httpx.Response(
+            200, json={"allowed": message["action"] in p["permissions"], "userId": p["id"]}
+        )
+
+    def headers(
+        token: str = "employee", key: str = "fixture-http-create-0001", etag: str | None = None
+    ) -> dict[str, str]:
+        result = {"Authorization": f"Bearer {token}", "Idempotency-Key": key}
+        if etag is not None:
+            result["If-Match"] = etag
+        return result
+
+    body = {
+        "title": "HTTP M2",
+        "description": "Не для клиента",
+        "clientId": client_id,
+        "partnerIds": [partner_id],
+        "deadlineDate": "2030-01-02",
+        "confirmRequired": True,
+        "characteristics": [
+            {
+                "definition": {
+                    "name": "Тираж",
+                    "kind": "integer",
+                    "required": True,
+                    "visibleTo": ["internal", "client"],
+                },
+                "value": 42,
+            }
+        ],
+    }
+    with TestClient(
+        create_app(tmp_path, auth_transport=httpx.MockTransport(d), run_outbox_worker=False)
+    ) as client:
+        created = client.post("/api/v1/orders", json=body, headers=headers())
+        assert created.status_code == 201, created.text
+        validate_response(contract, "/api/v1/orders", "post", 201, created.json())
+        assert len(lookups) == 2
+        order_id = created.json()["id"]
+        url = created.headers["Location"]
+        tag = created.headers["ETag"]
+        principals["customer"]["enabled"] = False
+        replay = client.post("/api/v1/orders", json=body, headers=headers())
+        assert replay.status_code == 201 and replay.json() == created.json()
+        assert len(lookups) == 2  # replay did not reassign the disabled participant
+        failed = client.post(
+            "/api/v1/orders", json=body, headers=headers(key="fixture-http-create-fail")
+        )
+        assert failed.status_code == 422
+        principals["customer"]["enabled"] = True
+        customer = client.get(url, headers=headers("customer"))
+        assert customer.status_code == 200
+        validate_response(contract, "/api/v1/orders/{id}", "get", 200, customer.json())
+        assert "description" not in customer.json()
+        assert len(customer.json()["characteristics"]) == 1
+        partner = client.get(url, headers=headers("partner"))
+        assert partner.status_code == 200 and partner.json()["characteristics"] == []
+        assert client.get(url, headers=headers("administrator")).status_code == 404
+        assert (
+            client.get("/api/v1/orders", headers=headers("administrator")).json()["totalItems"] == 0
+        )
+        assert (
+            client.get(
+                "/api/v1/orders", params={"clientId": client_id}, headers=headers("customer")
+            ).status_code
+            == 403
+        )
+        assert (
+            client.get(
+                "/api/v1/orders", params={"stageId": str(uuid4())}, headers=headers()
+            ).status_code
+            == 503
+        )
+        current_field = created.json()["characteristics"][0]["definition"]
+        current_field.pop("templateDefinitionId", None)
+        patch = {
+            "title": "HTTP M2 revised",
+            "characteristics": [
+                {"definition": current_field, "value": 43},
+                {
+                    "definition": {
+                        "name": "Материал",
+                        "kind": "text",
+                        "required": False,
+                        "visibleTo": ["internal"],
+                    },
+                    "value": "бумага",
+                },
+            ],
+        }
+        changed = client.patch(
+            url, json=patch, headers=headers(key="fixture-http-patch-0001", etag=tag)
+        )
+        assert changed.status_code == 200, changed.text
+        validate_response(contract, "/api/v1/orders/{id}", "patch", 200, changed.json())
+        assert (
+            client.patch(
+                url, json=patch, headers=headers(key="fixture-http-patch-0001", etag=tag)
+            ).json()
+            == changed.json()
+        )
+        assert (
+            client.patch(
+                url,
+                json={"title": "Outdated"},
+                headers=headers(key="fixture-http-patch-0002", etag=tag),
+            ).status_code
+            == 412
+        )
+        tag = changed.headers["ETag"]
+        member_route = f"/internal/v1/orders/{order_id}/access/{client_id}"
+        assert (
+            client.get(
+                member_route, headers={"X-Service-Token": "legacy-common-fixture"}
+            ).status_code
+            == 403
+        )
+        member = client.get(member_route, headers={"X-Service-Token": "fixture-d-to-a"})
+        assert member.json()["kinds"] == ["client"]
+        validate_response(
+            contract, "/internal/v1/orders/{id}/access/{userId}", "get", 200, member.json()
+        )
+        assert (
+            client.delete(
+                url, headers=headers(key="fixture-http-protected-del", etag=tag)
+            ).status_code
+            == 409
+        )
+        copied = client.post(
+            url + "/copy",
+            json={"fields": ["title", "characteristics"]},
+            headers=headers(key="fixture-http-copy-0001"),
+        )
+        assert copied.status_code == 201, copied.text
+        validate_response(contract, "/api/v1/orders/{id}/copy", "post", 201, copied.json())
+        assert copied.json()["number"] != created.json()["number"]
+        copy_url = copied.headers["Location"]
+        assert (
+            client.delete(
+                copy_url,
+                headers=headers(key="fixture-http-delete-0001", etag=copied.headers["ETag"]),
+            ).status_code
+            == 204
+        )
+        assert (
+            client.delete(
+                copy_url,
+                headers=headers(key="fixture-http-delete-0001", etag=copied.headers["ETag"]),
+            ).status_code
+            == 204
+        )
+        assert client.get(copy_url, headers=headers()).status_code == 404
+        changed = client.put(
+            url + "/participants",
+            json=[],
+            headers=headers(key="fixture-http-members-0001", etag=tag),
+        )
+        assert changed.status_code == 200 and changed.json() == []
+        assert client.get(url, headers=headers("customer")).status_code == 404
+        assert (
+            client.get(member_route, headers={"X-Service-Token": "fixture-d-to-a"}).json()["kinds"]
+            == []
+        )
+        archived = client.post(
+            url + "/archive",
+            headers=headers(key="fixture-http-archive-0001", etag=changed.headers["ETag"]),
+        )
+        assert archived.status_code == 200 and archived.json()["archived"]
+        validate_response(contract, "/api/v1/orders/{id}/archive", "post", 200, archived.json())
+        hist = client.get(url + "/history", headers=headers())
+        assert hist.status_code == 200 and hist.json()["totalItems"] == 4
+        validate_response(contract, "/api/v1/orders/{id}/history", "get", 200, hist.json())
+        settings_url = "/api/v1/orders/numbering-settings"
+        settings = client.get(settings_url, headers=headers())
+        assert settings.status_code == 200
+        validate_response(contract, settings_url, "get", 200, settings.json())
+        policy = {**settings.json(), "prefix": "HTTP-FIXTURE"}
+        changed_policy = client.patch(
+            settings_url,
+            json=policy,
+            headers=headers(key="fixture-http-policy-001", etag=settings.headers["ETag"]),
+        )
+        assert changed_policy.status_code == 200, changed_policy.text
+        validate_response(contract, settings_url, "patch", 200, changed_policy.json())
+        assert (
+            client.patch(
+                settings_url,
+                json=policy,
+                headers=headers(key="fixture-http-policy-001", etag=settings.headers["ETag"]),
+            ).headers["ETag"]
+            == changed_policy.headers["ETag"]
+        )
+        assert (
+            client.patch(
+                settings_url,
+                json=settings.json(),
+                headers=headers(key="fixture-http-policy-002", etag=changed_policy.headers["ETag"]),
+            ).status_code
+            == 200
+        )
+        workflow = client.post(
+            "/api/v1/workflows", json=PAYLOAD, headers=headers(key="fixture-http-workflow-01")
+        )
+        assert workflow.status_code == 201
+        field_url = workflow.headers["Location"] + "/field-definitions"
+        fields = [
+            {
+                "name": "Материал",
+                "kind": "select",
+                "required": True,
+                "visibleTo": ["internal"],
+                "choices": ["бумага", "картон"],
+            }
+        ]
+        saved = client.put(
+            field_url,
+            json=fields,
+            headers=headers(key="fixture-http-workflow-fields-01", etag=workflow.headers["ETag"]),
+        )
+        assert saved.status_code == 200, saved.text
+        validate_response(
+            contract, "/api/v1/workflows/{id}/field-definitions", "put", 200, saved.json()
+        )
+        assert (
+            client.put(
+                field_url,
+                json=fields,
+                headers=headers(
+                    key="fixture-http-workflow-fields-01", etag=workflow.headers["ETag"]
+                ),
+            ).json()
+            == saved.json()
+        )
+        assert client.get(field_url, headers=headers()).json() == saved.json()
+
+
+def test_outbox_retry_same_event_and_exact_receipt(local_db: dict[str, str]) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from da_core.audit_delivery import dispatch_once
+    from da_core.auth import AuthClient
+    from da_core.db import runtime_engine
+
+    event, actor, correlation, obj, audit_id = (uuid4() for _ in range(5))
+    occurred = datetime(2000, 1, 1, tzinfo=UTC)
+    execute(
+        local_db,
+        """INSERT INTO da_core.outbox_events(
+        event_id,actor_id,object_type,object_id,action,result,occurred_at,correlation_id,next_attempt_at)
+        VALUES($1,$2,'order',$3,'order.create','success',$4,$5,$4)
+    """,
+        event,
+        actor,
+        obj,
+        occurred,
+        correlation,
+    )
+    seen = []
+
+    def d(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/internal/v1/audit/events"
+        assert request.headers["X-Service-Token"] == "ci-service-token-not-production"
+        assert "Authorization" not in request.headers
+        body = json.loads(request.content)
+        seen.append(body)
+        if len(seen) == 1:
+            # D may have accepted, but transport dropped the response.
+            raise httpx.ReadTimeout("fixture lost response", request=request)
+        receipt = {
+            "eventId": body["eventId"],
+            "auditId": str(audit_id),
+            "actorId": body["actorId"],
+            "occurredAt": body["occurredAt"],
+            "correlationId": body["correlationId"],
+            "service": "core-web",
+        }
+        if len(seen) == 2:
+            receipt["correlationId"] = str(uuid4())
+        return httpx.Response(200, json=receipt)
+
+    async def scenario() -> None:
+        engine = runtime_engine()
+        assert engine is not None
+        try:
+            auth = AuthClient(httpx.MockTransport(d))
+            assert await dispatch_once(engine, auth, now=occurred)
+            assert not await dispatch_once(engine, auth, now=occurred + timedelta(seconds=1))
+            assert await dispatch_once(engine, auth, now=occurred + timedelta(seconds=2))
+            row = (
+                await query(
+                    local_db,
+                    "SELECT attempts,delivered_at FROM da_core.outbox_events WHERE event_id=$1",
+                    event,
+                )
+            )[0]
+            assert row["attempts"] == 2 and row["delivered_at"] is None
+            assert await dispatch_once(engine, auth, now=occurred + timedelta(seconds=6))
+            row = (
+                await query(
+                    local_db,
+                    "SELECT attempts,delivered_at FROM da_core.outbox_events WHERE event_id=$1",
+                    event,
+                )
+            )[0]
+            assert row["attempts"] == 3 and row["delivered_at"] is not None
+            assert seen[0] == seen[1] == seen[2]
+            assert seen[0]["eventId"] == str(event)
+            assert not await dispatch_once(engine, auth, now=occurred + timedelta(seconds=10))
+        finally:
+            await engine.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_patch_preserves_invisible_characteristics(local_db: dict[str, str]) -> None:
+    from uuid import UUID
+    from zoneinfo import ZoneInfo
+
+    from da_core.db import runtime_engine
+    from da_core.errors import ApiFailure
+    from da_core.order_service import OrderService
+    from da_core.orders_domain import Actor, FieldDefinition, OrderDraft, OrderPatch
+
+    async def scenario() -> None:
+        engine = runtime_engine()
+        assert engine is not None
+        actor = Actor(
+            uuid4(), "employee", frozenset({"orders.read", "orders.internal.read", "orders.write"})
+        )
+        service = OrderService(engine, ZoneInfo("Europe/Moscow"))
+        visible = FieldDefinition(name="Видимое", kind="text")
+        hidden = FieldDefinition(name="Клиенту", kind="text", visible_to={"client"})
+        try:
+            created = await service.create(
+                actor,
+                uuid4().hex,
+                OrderDraft(title="Скрытые поля"),
+                uuid4(),
+                definitions=[visible, hidden],
+                values={visible.id: "old", hidden.id: "unchanged"},
+            )
+            oid = UUID(created.data["id"])
+            assert len(created.data["characteristics"]) == 1
+            changed = await service.patch(
+                actor,
+                oid,
+                uuid4().hex,
+                created.etag,
+                OrderPatch(),
+                uuid4(),
+                definitions=[visible],
+                values={visible.id: "new"},
+                explicit_field_ids=frozenset({visible.id}),
+            )
+            assert changed.data["characteristics"][0]["value"] == "new"
+            rows = await query(
+                local_db, "SELECT id,value FROM da_core.order_fields WHERE order_id=$1", oid
+            )
+            assert {r["id"]: json.loads(r["value"]) for r in rows} == {
+                visible.id: "new",
+                hidden.id: "unchanged",
+            }
+            with pytest.raises(ApiFailure) as denied:
+                await service.patch(
+                    actor,
+                    oid,
+                    uuid4().hex,
+                    changed.etag,
+                    OrderPatch(),
+                    uuid4(),
+                    definitions=[hidden],
+                    values={hidden.id: "oops"},
+                    explicit_field_ids=frozenset({hidden.id}),
+                )
+            assert denied.value.status == 422
+        finally:
+            await engine.dispose()
+
+    asyncio.run(scenario())

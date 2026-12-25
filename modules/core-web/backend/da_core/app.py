@@ -1,11 +1,14 @@
 """Module A HTTP entry point."""
 
+import asyncio
 import logging
+import os
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Annotated
 from uuid import UUID, uuid4
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
 from fastapi import FastAPI, Header, Request
@@ -15,9 +18,12 @@ from fastapi.staticfiles import StaticFiles
 from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 from starlette.exceptions import HTTPException
 
+from da_core.audit_delivery import deliver_loop
 from da_core.auth import AuthClient
 from da_core.db import database_ready, runtime_engine
 from da_core.errors import ApiFailure, error, unavailable
+from da_core.order_api import build_router
+from da_core.order_service import OrderService
 from da_core.workflows import WorkflowInput, create_workflow, get_workflow
 
 log = logging.getLogger(__name__)
@@ -27,16 +33,33 @@ def create_app(
     web_root: Path | None = None,
     *,
     auth_transport: httpx.AsyncBaseTransport | None = None,
+    run_outbox_worker: bool = True,
 ) -> FastAPI:
     root = web_root if web_root is not None else Path("/da/web")
     engine = runtime_engine()
     auth = AuthClient(auth_transport)
+    order_service = None
+    if engine is not None:
+        try:
+            order_service = OrderService(
+                engine,
+                ZoneInfo(os.getenv("DA_ORGANIZATION_TIMEZONE", "Europe/Moscow")),
+            )
+        except ZoneInfoNotFoundError:
+            log.error("Organization timezone configuration is invalid")
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        task = None
+        if engine is not None and run_outbox_worker and auth.service_token and auth.url:
+            task = asyncio.create_task(deliver_loop(engine, auth))
         try:
             yield
         finally:
+            if task is not None:
+                task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await task
             if engine is not None:
                 await engine.dispose()
 
@@ -107,6 +130,8 @@ def create_app(
             return error(request, 503, "WEB_UNAVAILABLE", "Веб-приложение недоступно")
         if not await database_ready(engine):
             return error(request, 503, "DB_UNAVAILABLE", "База данных недоступна")
+        if order_service is None:
+            return error(request, 503, "CONFIG_UNAVAILABLE", "Настройки ядра недоступны")
         return {"status": "ok"}
 
     @app.get("/", include_in_schema=False)
@@ -147,6 +172,7 @@ def create_app(
         result, tag = await get_workflow(engine, id)
         return JSONResponse(content=result.model_dump(mode="json"), headers={"ETag": tag})
 
+    app.include_router(build_router(auth, engine, order_service))
     if (root / "assets").is_dir():
         app.mount("/assets", StaticFiles(directory=root / "assets"), name="web-assets")
     return app

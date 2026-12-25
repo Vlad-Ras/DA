@@ -78,6 +78,7 @@ outbox = Table(
     Column("attempts", Integer, nullable=False, server_default="0"),
     Column("next_attempt_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
     Column("delivered_at", DateTime(timezone=True), nullable=True),
+    Column("last_error", String(64), nullable=True),
     CheckConstraint("attempts >= 0", name="outbox_attempts_nonnegative"),
     CheckConstraint("result IN ('success', 'failure')", name="outbox_result_valid"),
 )
@@ -89,8 +90,9 @@ idempotency = Table(
     Column("key_hash", String(64), primary_key=True),
     Column("request_hash", String(64), nullable=False),
     Column(
-        "object_id", UUID(as_uuid=True), ForeignKey("da_core.workflow_templates.id"), nullable=False
+        "object_id", UUID(as_uuid=True), ForeignKey("da_core.workflow_templates.id"), nullable=True
     ),
+    Column("order_id", UUID(as_uuid=True), ForeignKey("da_core.orders.id"), nullable=True),
     Column("response", JSONB, nullable=False),
     Column("etag", String(256), nullable=False),
     Column("created_at", DateTime(timezone=True), nullable=False, server_default=func.now()),

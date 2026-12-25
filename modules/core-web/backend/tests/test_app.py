@@ -31,7 +31,13 @@ def test_missing_web_is_not_ready(tmp_path: Path) -> None:
 
 def test_no_fabricated_business_api(tmp_path: Path) -> None:
     client = TestClient(create_app(built_web(tmp_path)))
-    for path in ("/api/v1/orders", "/internal/v1/auth/check", "/openapi.json", "/docs"):
+    assert client.get("/api/v1/orders").status_code == 401
+    for path in (
+        "/internal/v1/auth/check",
+        "/openapi.json",
+        "/docs",
+        "/api/v1/orders/00000000-0000-0000-0000-000000000001/comments",
+    ):
         response = client.get(path)
         assert response.status_code == 404
         assert response.json()["code"] == "NOT_FOUND"
