@@ -48,4 +48,22 @@ driver_hash=$(module_source_hash "$repo" "$driver_sha" core-web)
 echo changed >> "$repo/modules/core-web/app.py"
 module_sha=$(commit module)
 [[ "$(module_source_hash "$repo" "$module_sha" core-web)" != "$driver_hash" ]]
-echo "PASS: archive Git modes under private umask; private context; scoped cache invalidation"
+module_hash=$(module_source_hash "$repo" "$module_sha" core-web)
+mkdir -p "$repo/design" "$repo/packages/ui"
+printf '{"color":{"primary":"#9E0059"}}\n' > "$repo/design/tokens.json"
+printf '{"name":"@da/ui"}\n' > "$repo/packages/ui/package.json"
+design_sha=$(commit design)
+design_hash=$(module_source_hash "$repo" "$design_sha" core-web)
+[[ "$design_hash" != "$module_hash" ]]
+echo tokens >> "$repo/design/tokens.json"
+tokens_sha=$(commit tokens)
+tokens_hash=$(module_source_hash "$repo" "$tokens_sha" core-web)
+[[ "$tokens_hash" != "$design_hash" ]]
+echo component >> "$repo/packages/ui/package.json"
+ui_sha=$(commit ui)
+[[ "$(module_source_hash "$repo" "$ui_sha" core-web)" != "$tokens_hash" ]]
+mkdir -p "$tmp/shared-context"
+archive_context "$repo" "$ui_sha" "$tmp/shared-context" modules/core-web design packages
+[[ -r "$tmp/shared-context/design/tokens.json" && -r "$tmp/shared-context/packages/ui/package.json" ]]
+[[ ! -e "$tmp/shared-context/modules/files" ]]
+echo "PASS: Git archive modes; private context; module and shared design/UI cache invalidation"

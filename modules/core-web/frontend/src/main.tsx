@@ -5,7 +5,6 @@ import "./base.css";
 
 const root = document.getElementById("root");
 if (!root) throw new Error("Не найден корневой элемент приложения");
-
 createRoot(root).render(
   <StrictMode>
     <App />
