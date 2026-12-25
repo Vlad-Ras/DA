@@ -33,6 +33,7 @@ document_links = Table(
     Column("visible_internal", Boolean, nullable=False),
     Column("visible_client", Boolean, nullable=False),
     Column("partner_id", UUID(as_uuid=True), nullable=True),
+    Column("partner_task_id", UUID(as_uuid=True), nullable=True),
     Column("approval_mode", String(16), nullable=False),
     Column("state", String(16), nullable=False),
     Column("file_size", BigInteger, nullable=True),
@@ -103,10 +104,21 @@ document_links = Table(
         "category",
         "group_name",
         "partner_id",
+        "partner_task_id",
         unique=True,
         postgresql_nulls_not_distinct=True,
         postgresql_where=text("state IN ('pending','active')"),
     ),
+    ForeignKeyConstraint(
+        ["order_id", "partner_task_id", "partner_id"],
+        [
+            "da_core.partner_tasks.order_id",
+            "da_core.partner_tasks.id",
+            "da_core.partner_tasks.partner_id",
+        ],
+    ),
+    CheckConstraint("partner_task_id IS NULL OR partner_id IS NOT NULL"),
+    UniqueConstraint("id", "version_id", "partner_task_id", name="document_task_version_identity"),
 )
 document_history = Table(
     "document_history",
@@ -159,6 +171,7 @@ order_comments = Table(
     Column("author_id", UUID(as_uuid=True), nullable=False),
     Column("audience", String(16), nullable=False),
     Column("partner_id", UUID(as_uuid=True), nullable=True),
+    Column("partner_task_id", UUID(as_uuid=True), nullable=True),
     Column("body", String(10000), nullable=False),
     Column("revision", BigInteger, nullable=False, server_default="1"),
     Column("created_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
@@ -177,6 +190,15 @@ order_comments = Table(
     CheckConstraint("length(btrim(body))>0", name="comment_body"),
     CheckConstraint("revision>=1", name="comment_revision"),
     Index("comment_scope_idx", "order_id", "audience", "partner_id", "created_at", "id"),
+    ForeignKeyConstraint(
+        ["order_id", "partner_task_id", "partner_id"],
+        [
+            "da_core.partner_tasks.order_id",
+            "da_core.partner_tasks.id",
+            "da_core.partner_tasks.partner_id",
+        ],
+    ),
+    CheckConstraint("partner_task_id IS NULL OR partner_id IS NOT NULL"),
 )
 comment_attachments = Table(
     "comment_attachments",
@@ -215,7 +237,11 @@ notification_outbox = Table(
     "notification_outbox",
     metadata,
     Column("event_id", UUID(as_uuid=True), primary_key=True),
-    Column("order_id", UUID(as_uuid=True), ForeignKey("da_core.orders.id"), nullable=False),
+    Column("order_id", UUID(as_uuid=True), ForeignKey("da_core.orders.id"), nullable=True),
+    Column("inquiry_id", UUID(as_uuid=True), ForeignKey("da_core.inquiries.id"), nullable=True),
+    Column(
+        "partner_task_id", UUID(as_uuid=True), ForeignKey("da_core.partner_tasks.id"), nullable=True
+    ),
     Column("object_id", UUID(as_uuid=True), nullable=False),
     Column("actor_id", UUID(as_uuid=True), nullable=False),
     Column("kind", String(64), nullable=False),
@@ -226,6 +252,7 @@ notification_outbox = Table(
     Column("attempts", BigInteger, nullable=False, server_default="0"),
     Column("next_attempt_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
     Column("delivered_at", DateTime(timezone=True), nullable=True),
+    Column("target_snapshot", Boolean, nullable=False, server_default=text("false")),
     CheckConstraint("audience IN ('internal','client','partner')", name="notification_audience"),
     CheckConstraint(
         "(audience='partner') = (partner_id IS NOT NULL)", name="notification_partner_scope"

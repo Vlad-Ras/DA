@@ -120,6 +120,11 @@ class FileStorageClient(FileStoragePort):
                     json={
                         "orderId": str(intent.order_id),
                         "stageId": str(intent.stage_id) if intent.stage_id else None,
+                        **(
+                            {"partnerTaskId": str(intent.visibility.partner_task_id)}
+                            if intent.visibility.partner_task_id
+                            else {}
+                        ),
                     }
                     if method == "PUT"
                     else None,

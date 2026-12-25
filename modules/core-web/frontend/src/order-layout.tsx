@@ -1,16 +1,10 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import { Button } from "@da/ui";
-
-const keys = [
-  "overview",
-  "participants",
-  "production",
-  "history",
-  "related",
-  "materials",
-  "discussions",
-] as const;
-type Key = (typeof keys)[number];
+import {
+  blocks as keys,
+  usePreferences,
+  type Block as Key,
+} from "./preferences";
 type Layout = { order: Key[]; collapsed: Key[] };
 export function normalizeLayout(value: unknown): Layout {
   const shape =
@@ -26,31 +20,18 @@ export function normalizeLayout(value: unknown): Layout {
   };
 }
 export type OrderSection = { id: Key; name: string; content: ReactNode };
-export function OrderLayout({
-  userId,
-  sections,
-}: {
-  userId: string;
-  sections: OrderSection[];
-}) {
-  const storageKey = `da:order-layout:${userId}`;
-  const [layout, setLayout] = useState<Layout>(() => {
-    try {
-      return normalizeLayout(
-        JSON.parse(localStorage.getItem(storageKey) ?? "null"),
-      );
-    } catch {
-      return normalizeLayout(null);
-    }
-  });
+export function OrderLayout({ sections }: { sections: OrderSection[] }) {
+  const preference = usePreferences();
+  const [temporary, setTemporary] = useState<Layout | null>(null);
+  const layout = preference.editable
+    ? normalizeLayout(preference.value)
+    : (temporary ?? normalizeLayout(preference.value));
+  const setLayout = (next: Layout | ((before: Layout) => Layout)) => {
+    const value = typeof next === "function" ? next(layout) : next;
+    if (preference.editable) preference.save({ ...preference.value, ...value });
+    else setTemporary(value);
+  };
   const [customize, setCustomize] = useState(false);
-  useEffect(() => {
-    try {
-      localStorage.setItem(storageKey, JSON.stringify(layout));
-    } catch {
-      /* Presentation preferences may not persist in a restricted browser. */
-    }
-  }, [layout, storageKey]);
   const active = layout.order.filter((k) => sections.some((s) => s.id === k));
   const move = (id: Key, offset: number) => {
     const target = active[active.indexOf(id) + offset];
@@ -78,10 +59,14 @@ export function OrderLayout({
       {customize && (
         <div className="layout-help">
           <p className="muted">
-            Порядок и сворачивание сохраняются только для вашей учётной записи в
-            этом браузере.
+            {preference.editable
+              ? "Порядок и сворачивание сохраняются для вашей учётной записи на сервере."
+              : "Настройки действуют только до закрытия страницы; нет доступа к серверному сохранению."}
           </p>
-          <Button onClick={() => setLayout(normalizeLayout(null))}>
+          <Button
+            disabled={preference.busy}
+            onClick={() => setLayout(normalizeLayout(null))}
+          >
             Восстановить порядок
           </Button>
         </div>
@@ -94,6 +79,7 @@ export function OrderLayout({
             <div className="section-controls">
               <Button
                 aria-expanded={!collapsed}
+                disabled={preference.busy}
                 aria-controls={`order-section-${id}`}
                 onClick={() =>
                   setLayout((prev) => ({
@@ -109,14 +95,14 @@ export function OrderLayout({
               {customize && (
                 <div className="actions">
                   <Button
-                    disabled={i === 0}
+                    disabled={i === 0 || preference.busy}
                     onClick={() => move(id, -1)}
                     aria-label={`Переместить раздел ${section.name} выше`}
                   >
                     Выше
                   </Button>
                   <Button
-                    disabled={i === active.length - 1}
+                    disabled={i === active.length - 1 || preference.busy}
                     onClick={() => move(id, 1)}
                     aria-label={`Переместить раздел ${section.name} ниже`}
                   >

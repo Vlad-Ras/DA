@@ -50,7 +50,7 @@ def validate_response(doc: dict[str, Any], path: str, method: str, status: int, 
 def test_order_route_contract_and_scoped_service_identity(
     contract: dict[str, Any], tmp_path: Path
 ) -> None:
-    assert contract["info"]["version"] == "0.4.0"
+    assert contract["info"]["version"] == "0.5.0"
     # In-process schema only: production docs and OpenAPI URLs stay disabled.
     routes = {
         (path, method)
@@ -82,6 +82,20 @@ def test_order_route_contract_and_scoped_service_identity(
         "/api/v1/orders/{id}/stages/{stageId}/deadline": {"patch"},
         "/api/v1/orders/{id}/corrections": {"post"},
         "/internal/v1/orders/{id}/access/{userId}": {"get"},
+        "/api/v1/partner-tasks": {"get"},
+        "/api/v1/orders/{id}/partner-tasks": {"get", "post"},
+        "/api/v1/orders/{id}/partner-tasks/{taskId}": {"get", "patch"},
+        "/api/v1/orders/{id}/partner-tasks/{taskId}/actions": {"post"},
+        "/api/v1/orders/{id}/partner-tasks/{taskId}/history": {"get"},
+        "/api/v1/orders/{id}/partner-tasks/{taskId}/results": {"post"},
+        "/api/v1/orders/{id}/partner-tasks/{taskId}/results/{linkId}/reconcile": {"post"},
+        "/api/v1/inquiries": {"get", "post"},
+        "/api/v1/inquiries/{id}": {"get"},
+        "/api/v1/inquiries/{id}/actions": {"post"},
+        "/api/v1/inquiries/{id}/history": {"get"},
+        "/api/v1/me/preferences": {"get", "put"},
+        "/api/v1/me/notifications": {"get"},
+        "/api/v1/me/notifications/{eventId}": {"patch"},
         "/api/v1/orders/{id}/documents": {"get", "post"},
         "/api/v1/orders/{id}/documents/{linkId}": {"patch", "delete"},
         "/api/v1/orders/{id}/documents/{linkId}/versions": {"post"},
@@ -113,6 +127,11 @@ def test_order_route_contract_and_scoped_service_identity(
     assert contract["paths"]["/internal/v1/orders/{id}/access/{userId}"]["get"]["security"] == [
         {"dServiceAuth": []}
     ]
+    for name in ("AuditInput", "DeferredUserAuditInput"):
+        assert {"document", "partner_task", "inquiry"} <= set(
+            contract["components"]["schemas"][name]["properties"]["objectType"]["enum"]
+        )
+    assert "partnerTaskId" in contract["components"]["schemas"]["PinInput"]["properties"]
     assert "number" not in contract["components"]["schemas"]["OrderInput"]["properties"]
     assert "number" not in contract["components"]["schemas"]["OrderPatch"]["properties"]
 

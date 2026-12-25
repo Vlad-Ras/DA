@@ -16,6 +16,7 @@ from da_core.idempotency import reserve
 from da_core.material_models import document_links, order_comments
 from da_core.materials_readiness import conditions_ready
 from da_core.models import idempotency, outbox, versions, workflows
+from da_core.notification_events import enqueue
 from da_core.order_models import order_history, orders
 from da_core.order_service import (
     OrderResult,
@@ -501,6 +502,19 @@ class ProductionService:
                     correlation_id=correlation_id,
                 )
             )
+            if action in ("assign", "deadline.update") and result.stage.assignee_id:
+                await enqueue(
+                    conn,
+                    order_id=order_id,
+                    object_id=stage_id,
+                    actor_id=actor.id,
+                    kind="stage." + action,
+                    audience="internal",
+                    partner_id=None,
+                    occurred_at=now,
+                    correlation_id=correlation_id,
+                    targets={result.stage.assignee_id},
+                )
             await conn.execute(
                 insert(idempotency).values(
                     actor_id=actor.id,

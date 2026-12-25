@@ -26,7 +26,7 @@ def test_separate_partner_audiences_default_deny() -> None:
     partner_b = Actor(b, "partner", frozenset({"comments.read"}))
     client = Actor(uuid4(), "client", frozenset({"comments.read"}))
     employee = Actor(uuid4(), "employee", frozenset({"comments.read", "orders.internal.read"}))
-    scope = DiscussionScope(audience="partner", partner_id=a)
+    scope = DiscussionScope(audience="partner", partner_id=a, partner_task_id=uuid4())
     assert not can_see_discussion(partner_a, scope, partner_task_access=False)
     assert can_see_discussion(partner_a, scope, partner_task_access=True)
     assert not can_see_discussion(partner_b, scope, partner_task_access=True)

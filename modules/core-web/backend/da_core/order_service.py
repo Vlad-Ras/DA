@@ -32,6 +32,7 @@ from sqlalchemy.sql.elements import ColumnElement
 
 from da_core.errors import ApiFailure, etag_check, forbidden, not_found
 from da_core.idempotency import Reservation, reserve
+from da_core.inquiry_models import inquiries
 from da_core.material_models import document_links, order_comments
 from da_core.models import idempotency, outbox
 from da_core.order_models import (
@@ -65,6 +66,8 @@ from da_core.orders_domain import (
     validate_values,
     visible_field_values,
 )
+from da_core.partner_access import task_clause
+from da_core.partner_models import partner_tasks
 from da_core.production_models import order_relations, order_stages
 
 PartyClaims = Sequence[tuple[UUID, PartyKind]]
@@ -141,6 +144,8 @@ def scope(actor: Actor) -> ColumnElement[bool]:
             participants.c.kind == kind,
         )
     )
+    if actor.kind == "partner":
+        return member & task_clause(orders.c.id, actor.id)
     return or_(orders.c.created_by == actor.id, member) if actor.internal else member
 
 
@@ -733,6 +738,10 @@ class OrderService:
                         )
                     ).scalars()
                 )
+                if "partner" in kinds and not await conn.scalar(
+                    select(task_clause(order_id, user_id))
+                ):
+                    kinds.discard("partner")
                 if row["created_by"] == user_id:
                     kinds.add("employee")
         return {
@@ -744,6 +753,8 @@ class OrderService:
 
     async def get(self, actor: Actor, order_id: UUID) -> OrderResult:
         actor.require("orders.read")
+        if actor.kind == "partner":
+            raise not_found()  # External partner has a task workspace, not a whole order card.
         async with self.engine.connect() as conn:
             await conn.execution_options(isolation_level="REPEATABLE READ")
             async with conn.begin():
@@ -753,6 +764,8 @@ class OrderService:
 
     async def list(self, actor: Actor, query: OrderSearch) -> dict[str, Any]:
         query.authorize_filters(actor)
+        if actor.kind == "partner":
+            raise forbidden()
         conditions = [orders.c.deleted_at.is_(None), scope(actor)]
         if query.stage_id is not None:
             conditions.append(
@@ -1198,6 +1211,28 @@ class OrderService:
                     or has_relation
                     or has_stage
                     or has_materials
+                    or bool(
+                        await conn.scalar(
+                            select(
+                                exists(
+                                    select(inquiries.c.id).where(
+                                        inquiries.c.linked_order_id == order_id
+                                    )
+                                )
+                            )
+                        )
+                    )
+                    or bool(
+                        await conn.scalar(
+                            select(
+                                exists(
+                                    select(partner_tasks.c.id).where(
+                                        partner_tasks.c.order_id == order_id
+                                    )
+                                )
+                            )
+                        )
+                    )
                 ):
                     raise ApiFailure(409, "ORDER_PROTECTED", "Заказ имеет защищённые связи")
             elif previous.archived_at is not None:

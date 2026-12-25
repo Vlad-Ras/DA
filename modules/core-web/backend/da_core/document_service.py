@@ -9,6 +9,7 @@ from pydantic import BaseModel, ConfigDict, StrictBool, StringConstraints
 from sqlalchemy import exists, func, insert, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
+from sqlalchemy.sql.elements import ColumnElement
 
 from da_core.discussions import visibility_from_row
 from da_core.errors import ApiFailure, etag_check, forbidden, not_found
@@ -30,9 +31,12 @@ from da_core.materials_domain import (
     require_active,
 )
 from da_core.models import idempotency, outbox
-from da_core.order_models import orders, participants
+from da_core.notification_events import enqueue
+from da_core.order_models import orders
 from da_core.order_service import find
 from da_core.orders_domain import Actor
+from da_core.partner_access import task_clause, task_grant, validate_target
+from da_core.partner_models import partner_tasks
 from da_core.production_models import order_stages
 
 
@@ -83,9 +87,16 @@ class DocumentSnapshot(BaseModel):
                     "stageId": str(i.stage_id) if i.stage_id else None,
                     "audiences": sorted(i.visibility.audiences),
                     "partnerId": str(i.visibility.partner_id) if i.visibility.partner_id else None,
+                    **(
+                        {"partnerTaskId": str(i.visibility.partner_task_id)}
+                        if i.visibility.partner_task_id
+                        else {}
+                    ),
                     "replacesId": str(self.replaces_id) if self.replaces_id else None,
                 }
             )
+        if actor.kind == "partner":
+            data["ownResult"] = self.created_by == actor.id and i.category == "partner"
         return data
 
 
@@ -139,37 +150,20 @@ def writeable(order: Any) -> None:
 
 
 async def validate_scope(conn: AsyncConnection, actor: Actor, intent: DocumentIntent) -> None:
-    if not can_see_document(actor, intent.visibility, partner_task_access=False):
+    grant = await task_grant(conn, actor, intent.order_id, intent.visibility.partner_task_id)
+    if not can_see_document(actor, intent.visibility, partner_task_access=grant):
         raise forbidden()
-    if intent.visibility.partner_id is not None:
-        if not await conn.scalar(
-            select(
-                exists(
-                    select(participants.c.user_id).where(
-                        participants.c.order_id == intent.order_id,
-                        participants.c.user_id == intent.visibility.partner_id,
-                        participants.c.kind == "partner",
-                    )
-                )
-            )
-        ):
-            raise not_found()
-    if intent.stage_id is not None:
-        if not await conn.scalar(
-            select(
-                exists(
-                    select(order_stages.c.id).where(
-                        order_stages.c.order_id == intent.order_id,
-                        order_stages.c.id == intent.stage_id,
-                        order_stages.c.retired_at.is_(None),
-                    )
-                )
-            )
-        ):
-            raise not_found()
 
 
 async def validate_write_target(conn: AsyncConnection, intent: DocumentIntent) -> None:
+    if intent.visibility.partner_id is not None:
+        await validate_target(
+            conn,
+            intent.order_id,
+            intent.visibility.partner_id,
+            intent.visibility.partner_task_id,
+            intent.stage_id,
+        )
     if (
         intent.approval_mode in ("employee", "both")
         and "internal" not in intent.visibility.audiences
@@ -257,6 +251,20 @@ async def record(
             correlation_id=correlation,
         )
     )
+    if action in ("document.approval", "document.confirm", "document.retire"):
+        for audience in current.intent.visibility.audiences:
+            await enqueue(
+                conn,
+                order_id=current.intent.order_id,
+                object_id=current.intent.id,
+                actor_id=actor.id,
+                kind=action,
+                audience=audience,
+                partner_id=current.intent.visibility.partner_id if audience == "partner" else None,
+                partner_task_id=current.intent.visibility.partner_task_id,
+                occurred_at=now,
+                correlation_id=correlation,
+            )
     await conn.execute(
         update(orders)
         .where(orders.c.id == current.intent.order_id)
@@ -293,11 +301,83 @@ class DocumentService:
         clock: Callable[[], datetime],
         storage: FileStoragePort,
         refresh_actor: Callable[[str], Awaitable[Actor]],
+        partner_task_id: UUID | None = None,
     ) -> None:
         self.engine = engine
         self.clock = clock
         self.storage = storage
         self.refresh_actor = refresh_actor
+        self.partner_task_id = partner_task_id
+
+    def _pin_authorize(self, actor: Actor) -> None:
+        if self.partner_task_id is None:
+            manage(actor)
+            return
+        if actor.kind != "partner":
+            raise forbidden()
+        for permission in (
+            "orders.partner_tasks.read",
+            "orders.partner_tasks.execute",
+            "orders.documents.read",
+            "files.read",
+        ):
+            actor.require(permission)
+
+    async def _pin_scope(
+        self,
+        conn: AsyncConnection,
+        actor: Actor,
+        intent: DocumentIntent,
+        *,
+        creator: UUID | None = None,
+        mutating: bool = True,
+    ) -> None:
+        if self.partner_task_id is None:
+            return
+        if (
+            intent.visibility.partner_task_id != self.partner_task_id
+            or intent.visibility.partner_id != actor.id
+            or intent.visibility.audiences != frozenset({"internal", "partner"})
+            or intent.category != "partner"
+            or intent.stage_id is not None
+            or intent.required
+            or intent.approval_mode != "none"
+            or (creator is not None and creator != actor.id)
+        ):
+            raise forbidden()
+        if not await task_grant(conn, actor, intent.order_id, self.partner_task_id):
+            raise not_found()
+        state = await conn.scalar(
+            select(partner_tasks.c.state).where(
+                partner_tasks.c.id == self.partner_task_id,
+            )
+        )
+        if mutating and state != "accepted":
+            raise ApiFailure(409, "TASK_TRANSITION_CONFLICT", "Сначала примите работу")
+
+    async def attach_partner_result(
+        self,
+        actor: Actor,
+        order_id: UUID,
+        file_id: UUID,
+        version_id: UUID,
+        key: str,
+        correlation: UUID,
+        bearer: str,
+    ) -> DocumentSnapshot:
+        if self.partner_task_id is None:
+            raise forbidden()
+        draft = DocumentDraft(
+            file_id=file_id,
+            version_id=version_id,
+            category="partner",
+            visibility=DocumentVisibility(
+                audiences=frozenset({"internal", "partner"}),
+                partner_id=actor.id,
+                partner_task_id=self.partner_task_id,
+            ),
+        )
+        return await self.attach(actor, order_id, draft, key, correlation, bearer)
 
     async def reserve_link(
         self,
@@ -307,7 +387,7 @@ class DocumentService:
         key: str,
         correlation: UUID,
     ) -> DocumentSnapshot:
-        manage(actor)
+        self._pin_authorize(actor)
         # Sets must be canonical for idempotent requests across process restarts.
         payload = draft.model_dump(mode="json")
         payload["visibility"]["audiences"] = sorted(draft.visibility.audiences)
@@ -320,6 +400,13 @@ class DocumentService:
             if operation.prior is not None:
                 current = await get_link(conn, order_id, operation.prior.intent.id)
                 await validate_scope(conn, actor, current.intent)
+                await self._pin_scope(
+                    conn,
+                    actor,
+                    current.intent,
+                    creator=current.created_by,
+                    mutating=current.intent.state == "pending",
+                )
                 return current
             writeable(order)
             intent = DocumentIntent(
@@ -328,9 +415,12 @@ class DocumentService:
                 **draft.model_dump(exclude={"replaces_id", "replace_match"}),
             )
             await validate_scope(conn, actor, intent)
+            await self._pin_scope(conn, actor, intent)
             await validate_write_target(conn, intent)
             replacement_revision = None
             if draft.replaces_id:
+                if self.partner_task_id is not None:
+                    raise forbidden()
                 previous = await get_link(conn, order_id, draft.replaces_id)
                 await validate_scope(conn, actor, previous.intent)
                 require_active(previous.intent)
@@ -341,6 +431,8 @@ class DocumentService:
                     or previous.intent.version_id == intent.version_id
                     or previous.intent.stage_id != intent.stage_id
                     or previous.intent.approval_mode != intent.approval_mode
+                    or previous.intent.visibility.partner_task_id
+                    != intent.visibility.partner_task_id
                 ):
                     raise ApiFailure(
                         422, "INVALID_REPLACEMENT", "Укажите новую версию того же файла и этапа"
@@ -362,6 +454,7 @@ class DocumentService:
                             visible_internal="internal" in intent.visibility.audiences,
                             visible_client="client" in intent.visibility.audiences,
                             partner_id=intent.visibility.partner_id,
+                            partner_task_id=intent.visibility.partner_task_id,
                             approval_mode=intent.approval_mode,
                             state="pending",
                             replaces_id=draft.replaces_id,
@@ -391,11 +484,18 @@ class DocumentService:
         receipt: PinReceipt,
         correlation: UUID,
     ) -> DocumentSnapshot:
-        manage(actor)
+        self._pin_authorize(actor)
         async with self.engine.begin() as conn:
             order = await find(conn, actor, pending.intent.order_id, lock=True)
             current = await get_link(conn, pending.intent.order_id, pending.intent.id)
             await validate_scope(conn, actor, current.intent)
+            await self._pin_scope(
+                conn,
+                actor,
+                current.intent,
+                creator=current.created_by,
+                mutating=current.intent.state == "pending",
+            )
             confirmed = confirm_pin(current.intent, receipt)
             if current.intent.state == "active":
                 return current
@@ -472,7 +572,7 @@ class DocumentService:
         fresh = await self.refresh_actor(bearer)
         if fresh.id != expected.id or fresh.kind != expected.kind:
             raise forbidden()
-        manage(fresh)
+        self._pin_authorize(fresh)
         return fresh
 
     async def attach(
@@ -502,11 +602,18 @@ class DocumentService:
     async def pending_for_actor(
         self, actor: Actor, order_id: UUID, link_id: UUID
     ) -> DocumentSnapshot:
-        manage(actor)
+        self._pin_authorize(actor)
         async with self.engine.begin() as conn:
             await find(conn, actor, order_id, lock=True)
             current = await get_link(conn, order_id, link_id)
             await validate_scope(conn, actor, current.intent)
+            await self._pin_scope(
+                conn,
+                actor,
+                current.intent,
+                creator=current.created_by,
+                mutating=current.intent.state == "pending",
+            )
             return current
 
     async def reconcile(
@@ -717,29 +824,56 @@ class DocumentService:
         page: int,
         size: int,
         stage_id: UUID | None,
+        partner_task_id: UUID | None = None,
     ) -> dict[str, Any]:
         actor.require("orders.documents.read")
         if page < 1 or not 1 <= size <= 100 or (page - 1) * size > 2**63 - 1:
             raise ApiFailure(422, "VALIDATION_ERROR", "Некорректная страница")
-        if actor.internal and not actor.full_view or actor.kind == "partner":
+        if (
+            actor.internal
+            and not actor.full_view
+            or actor.kind == "partner"
+            and partner_task_id is None
+        ):
             raise forbidden()
         conditions = [document_links.c.order_id == order_id]
         if actor.internal:
             conditions.extend(
                 [document_links.c.visible_internal.is_(True), document_links.c.state != "cancelled"]
             )
+        elif actor.kind == "partner":
+            conditions.extend(
+                [
+                    document_links.c.partner_id == actor.id,
+                    document_links.c.partner_task_id == partner_task_id,
+                    (document_links.c.state == "active")
+                    | (
+                        (document_links.c.state == "pending")
+                        & (document_links.c.created_by == actor.id)
+                        & (document_links.c.category == "partner")
+                    ),
+                ]
+            )
+            if stage_id is not None:
+                raise forbidden()
         else:
             conditions.extend(
                 [document_links.c.visible_client.is_(True), document_links.c.state == "active"]
             )
-            if stage_id is not None:
+            if stage_id is not None or partner_task_id is not None:
                 raise forbidden()  # No external discovery of internal stage UUIDs.
         if stage_id is not None:
             conditions.append(document_links.c.stage_id == stage_id)
+        if partner_task_id is not None:
+            conditions.append(document_links.c.partner_task_id == partner_task_id)
         async with self.engine.connect() as conn:
             await conn.execution_options(isolation_level="REPEATABLE READ")
             async with conn.begin():
                 await find(conn, actor, order_id)
+                if actor.kind == "partner" and not await task_grant(
+                    conn, actor, order_id, partner_task_id
+                ):
+                    raise not_found()
                 count = await conn.scalar(
                     select(func.count()).select_from(document_links).where(*conditions)
                 )
@@ -806,6 +940,7 @@ class DocumentService:
             canonical["visibility"] = {
                 "audiences": sorted(vis.audiences),
                 "partner_id": str(vis.partner_id) if vis.partner_id else None,
+                "partner_task_id": str(vis.partner_task_id) if vis.partner_task_id else None,
             }
         async with self.engine.begin() as conn:
             await find(conn, actor, order_id)
@@ -824,10 +959,17 @@ class DocumentService:
                 return current
             writeable(order)
             require_active(current.intent)
-            await validate_write_target(conn, current.intent)
             etag_check(if_match, current.tag)
             desired = DocumentIntent.model_validate({**current.intent.model_dump(), **changes})
+            if (
+                current.intent.visibility.partner_task_id is not None
+                and desired.visibility.partner_task_id != current.intent.visibility.partner_task_id
+            ):
+                raise ApiFailure(
+                    409, "TASK_SCOPE_IMMUTABLE", "Для другой задачи создайте отдельную связь"
+                )
             await validate_scope(conn, actor, desired)
+            await validate_write_target(conn, desired)
             if desired.file_visibility == "internal" and desired.visibility.audiences - {
                 "internal"
             }:
@@ -858,6 +1000,9 @@ class DocumentService:
                             document_links.c.partner_id.is_not_distinct_from(
                                 desired.visibility.partner_id
                             ),
+                            document_links.c.partner_task_id.is_not_distinct_from(
+                                desired.visibility.partner_task_id
+                            ),
                             document_links.c.state.in_(("active", "pending")),
                         )
                     )
@@ -878,6 +1023,7 @@ class DocumentService:
                             visible_internal="internal" in desired.visibility.audiences,
                             visible_client="client" in desired.visibility.audiences,
                             partner_id=desired.visibility.partner_id,
+                            partner_task_id=desired.visibility.partner_task_id,
                             revision=current.revision + 1,
                             updated_at=now,
                         )
@@ -949,8 +1095,24 @@ class DocumentService:
     async def version_access(
         self, actor: Actor, order_id: UUID, file_id: UUID, version_id: UUID
     ) -> bool:
-        if actor.kind == "partner" or actor.internal and not actor.full_view:
+        if (
+            actor.internal
+            and not actor.full_view
+            or actor.kind == "partner"
+            and "orders.partner_tasks.read" not in actor.permissions
+        ):
             return False
+        condition: ColumnElement[bool]
+        if actor.internal:
+            condition = document_links.c.visible_internal.is_(True)
+        elif actor.kind == "partner":
+            condition = (
+                task_clause(order_id, actor.id, document_links.c.partner_task_id)
+                & (document_links.c.partner_id == actor.id)
+                & document_links.c.partner_task_id.is_not(None)
+            )
+        else:
+            condition = document_links.c.visible_client.is_(True)
         async with self.engine.connect() as conn:
             await conn.execution_options(isolation_level="REPEATABLE READ")
             async with conn.begin():
@@ -971,11 +1133,7 @@ class DocumentService:
                                     document_links.c.state.in_(
                                         ("active", "retired") if actor.internal else ("active",)
                                     ),
-                                    (
-                                        document_links.c.visible_internal
-                                        if actor.internal
-                                        else document_links.c.visible_client
-                                    ).is_(True),
+                                    condition,
                                 )
                             )
                         )

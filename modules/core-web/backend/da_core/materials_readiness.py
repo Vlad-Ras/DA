@@ -91,7 +91,11 @@ async def conditions_ready(
 
     try:
         async with asyncio.timeout(5):
-            return all(await asyncio.gather(*(verify(i) for i in links)))
+            results = await asyncio.gather(*(verify(i) for i in links), return_exceptions=True)
+            for result in results:
+                if isinstance(result, BaseException):
+                    raise result
+            return all(results)
     except (TimeoutError, UnknownPinResult):
         raise ApiFailure(
             503, "READINESS_UNAVAILABLE", "Хранилище не подтвердило готовность материалов"

@@ -42,6 +42,7 @@ import { OrderEditor } from "./order-editor";
 import { ProductionPanel } from "./production-panel";
 import { OrderLayout, type OrderSection } from "./order-layout";
 import { DiscussionPanel, MaterialsPanel } from "./material-panels";
+import { OrderPartnerTasks } from "./partner-pages";
 type Navigate = (page: string) => void;
 
 const defaults = {
@@ -717,14 +718,24 @@ export function OrderDetail({
       id: "participants",
       name: "Участники",
       content: (
-        <ParticipantEditor
-          key={order.id + result.etag}
-          api={api}
-          order={order}
-          etag={result.etag}
-          identity={identity}
-          onChanged={changed}
-        />
+        <div className="stack">
+          <ParticipantEditor
+            key={order.id + result.etag}
+            api={api}
+            order={order}
+            etag={result.etag}
+            identity={identity}
+            onChanged={changed}
+          />
+          {can(identity, "orders.partner_tasks.read", true) && (
+            <OrderPartnerTasks
+              api={api}
+              identity={identity}
+              order={order}
+              navigate={navigate}
+            />
+          )}
+        </div>
       ),
     });
   if (full && can(identity, "orders.internal.read", true))
@@ -820,7 +831,7 @@ export function OrderDetail({
         </div>
       </header>
       <ErrorNotice error={remote.error} retry={changed} />
-      <OrderLayout userId={identity.user.id} sections={sections} />
+      <OrderLayout sections={sections} />
       <Dialog
         open={confirm !== null}
         title={

@@ -941,7 +941,9 @@ def test_m2_real_http_cycle_and_verified_membership(
         assert "description" not in customer.json()
         assert len(customer.json()["characteristics"]) == 1
         partner = client.get(url, headers=headers("partner"))
-        assert partner.status_code == 200 and partner.json()["characteristics"] == []
+        assert (
+            partner.status_code == 404
+        )  # M6 partner works in exact task scope, not the order card.
         assert client.get(url, headers=headers("administrator")).status_code == 404
         assert (
             client.get("/api/v1/orders", headers=headers("administrator")).json()["totalItems"] == 0
@@ -1667,6 +1669,7 @@ def test_patch_preserves_invisible_characteristics(local_db: dict[str, str]) -> 
 
 def test_m5_discussion_visibility_history_and_draft_protection(local_db) -> None:
     from datetime import UTC, datetime
+    from unittest.mock import AsyncMock
     from uuid import UUID
     from zoneinfo import ZoneInfo
 
@@ -1679,6 +1682,8 @@ def test_m5_discussion_visibility_history_and_draft_protection(local_db) -> None
     from da_core.materials_domain import DiscussionScope
     from da_core.order_service import OrderService
     from da_core.orders_domain import Actor, OrderDraft, VerifiedParty
+    from da_core.partner_domain import PartnerTaskDraft
+    from da_core.partner_service import PartnerTaskService
 
     employee = Actor(
         uuid4(),
@@ -1693,6 +1698,8 @@ def test_m5_discussion_visibility_history_and_draft_protection(local_db) -> None
                 "comments.read",
                 "comments.write",
                 "comments.manage",
+                "orders.partner_tasks.read",
+                "orders.partner_tasks.manage",
             }
         ),
     )
@@ -1734,17 +1741,42 @@ def test_m5_discussion_visibility_history_and_draft_protection(local_db) -> None
                 employee, order_id, draft, "m5-discussion-msg-002", uuid4()
             )
             assert replay == visible
+            task_ids = {}
             for index, person in enumerate((partner, other_partner)):
+                tasks = PartnerTaskService(engine, lambda: datetime.now(UTC), AsyncMock())
+                task = await tasks.create(
+                    employee,
+                    order_id,
+                    PartnerTaskDraft(partner_id=person.id, title="Fixture task"),
+                    VerifiedParty(person.id, "partner"),
+                    f"m6-fixture-task-{index}",
+                    uuid4(),
+                )
+                task_ids[person.id] = task.id
                 await discussion.create(
                     employee,
                     order_id,
                     CommentDraft(
-                        scope=DiscussionScope(audience="partner", partner_id=person.id),
+                        scope=DiscussionScope(
+                            audience="partner", partner_id=person.id, partner_task_id=task.id
+                        ),
                         text=f"partner-only-{index}",
                     ),
                     f"m5-discussion-partner-{index}",
                     uuid4(),
                 )
+            partner_actor = Actor(
+                partner.id, "partner", partner.permissions | {"orders.partner_tasks.read"}
+            )
+            own = await discussion.list_comments(
+                partner_actor, order_id, 1, 100, partner_task_id=task_ids[partner.id]
+            )
+            assert own["totalItems"] == 1 and own["data"][0]["text"] == "partner-only-0"
+            with pytest.raises(ApiFailure) as denied:
+                await discussion.list_comments(
+                    partner_actor, order_id, 1, 100, partner_task_id=task_ids[other_partner.id]
+                )
+            assert denied.value.status == 404
             listing = await discussion.list_comments(client, order_id, 1, 100)
             assert listing["totalItems"] == 1
             assert listing["data"][0]["id"] == str(visible.id)
@@ -1798,9 +1830,12 @@ def test_m5_discussion_visibility_history_and_draft_protection(local_db) -> None
                     await conn.scalar(
                         select(func.count())
                         .select_from(notification_outbox)
-                        .where(notification_outbox.c.order_id == order_id)
+                        .where(
+                            notification_outbox.c.order_id == order_id,
+                            notification_outbox.c.kind.like("comment.%"),
+                        )
                     )
-                    == 6
+                    == 9
                 )
             draft_order = await orders.create(
                 employee, "m5-protected-draft-01", OrderDraft(title="M5 protected draft"), uuid4()
@@ -2165,3 +2200,686 @@ def test_m5_http_pin_receipt_scope_and_comments(local_db, monkeypatch, tmp_path)
         # A never hosts B pin creation.
         pin = f"/internal/v1/files/{file_id}/versions/{version_id}/pins/{link_id}"
         assert client.put(pin, headers=headers).status_code in (404, 405)
+
+
+def test_m6_personal_preferences_recipient_dedup_and_current_scope(local_db) -> None:
+    from datetime import UTC, datetime
+    from uuid import UUID
+    from zoneinfo import ZoneInfo
+
+    from da_core.db import runtime_engine
+    from da_core.discussions import CommentDraft, DiscussionService
+    from da_core.errors import ApiFailure
+    from da_core.materials_domain import DiscussionScope
+    from da_core.order_service import OrderService
+    from da_core.orders_domain import Actor, OrderDraft, VerifiedParty
+    from da_core.workspace_domain import WorkspacePreferences
+    from da_core.workspace_service import NotificationService, PreferencesService
+
+    common = frozenset(
+        {
+            "orders.read",
+            "comments.read",
+            "comments.write",
+            "notifications.read",
+            "notifications.write",
+            "workspace.preferences.read",
+            "workspace.preferences.write",
+        }
+    )
+    owner = Actor(
+        uuid4(),
+        "employee",
+        common
+        | {
+            "orders.internal.read",
+            "orders.write",
+            "orders.participants.manage",
+        },
+    )
+    recipient = Actor(uuid4(), "employee", common | {"orders.internal.read"})
+    customer = Actor(uuid4(), "client", common)
+    stranger = Actor(uuid4(), "employee", recipient.permissions)
+
+    async def scenario() -> None:
+        engine = runtime_engine()
+        assert engine is not None
+        try:
+
+            def clock():
+                return datetime.now(UTC)
+
+            prefs = PreferencesService(engine, clock)
+            notices = NotificationService(engine, clock)
+            comments = DiscussionService(engine, clock)
+            orders = OrderService(engine, ZoneInfo("Europe/Moscow"))
+            defaults = await prefs.get(owner)
+            assert defaults.revision == 0
+            custom = WorkspacePreferences(order=("history",), collapsed=("overview",))
+            saved = await prefs.put(owner, custom, defaults.tag)
+            assert saved.revision == 1
+            assert (await prefs.get(owner)).data == custom
+            assert (await prefs.get(recipient)).revision == 0
+            with pytest.raises(ApiFailure) as error:
+                await prefs.put(owner, WorkspacePreferences(), defaults.tag)
+            assert error.value.status == 412
+            with pytest.raises(ApiFailure) as error:
+                await prefs.put(owner, WorkspacePreferences(), None)
+            assert error.value.status == 428
+
+            created = await orders.create(
+                owner,
+                "m6-notifications-order",
+                OrderDraft(title="M6 fixture"),
+                uuid4(),
+                verified_parties=[
+                    VerifiedParty(recipient.id, "employee"),
+                    VerifiedParty(customer.id, "client"),
+                ],
+            )
+            order_id = UUID(created.data["id"])
+            msg = CommentDraft(scope=DiscussionScope(audience="client"), text="customer-notice")
+            await comments.create(owner, order_id, msg, "m6-comment-event-001", uuid4())
+            await comments.create(owner, order_id, msg, "m6-comment-event-001", uuid4())
+            await comments.create(
+                owner,
+                order_id,
+                CommentDraft(
+                    scope=DiscussionScope(audience="internal"),
+                    text="staff-only",
+                ),
+                "m6-comment-event-002",
+                uuid4(),
+            )
+            # Other integration tests may share the disposable DB. Delivery is safely bounded.
+            for _ in range(10):
+                if not await notices.deliver():
+                    break
+            assert await notices.deliver() == 0
+            visible = await notices.list_notifications(customer, 1, 100)
+            assert visible["totalItems"] == 1
+            assert visible["data"][0]["kind"] == "comment.create"
+            assert "staff-only" not in repr(visible)
+            assert (await notices.list_notifications(recipient, 1, 100))["totalItems"] == 2
+            assert (await notices.list_notifications(stranger, 1, 100))["totalItems"] == 0
+            unknown = UUID(visible["data"][0]["id"])
+            with pytest.raises(ApiFailure) as error:
+                await notices.mark_read(stranger, unknown, read=True)
+            assert error.value.status == 404
+            await notices.mark_read(customer, unknown, read=True)
+            await notices.mark_read(customer, unknown, read=True)
+            assert (await notices.list_notifications(customer, 1, 100, unread=True))[
+                "totalItems"
+            ] == 0
+            await notices.mark_read(customer, unknown, read=False)
+            assert (await notices.list_notifications(customer, 1, 100, unread=True))[
+                "totalItems"
+            ] == 1
+            revoked = Actor(customer.id, customer.kind, common - {"comments.read"})
+            assert (await notices.list_notifications(revoked, 1, 100))["totalItems"] == 0
+            with pytest.raises(ApiFailure) as error:
+                await notices.mark_read(revoked, unknown, read=True)
+            assert error.value.status == 404
+        finally:
+            await engine.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_m6_partner_task_results_rework_and_revocation(local_db) -> None:
+    from datetime import UTC, date, datetime
+    from unittest.mock import AsyncMock
+    from uuid import UUID
+    from zoneinfo import ZoneInfo
+
+    from sqlalchemy import func, select
+
+    from da_core.db import runtime_engine
+    from da_core.document_service import DocumentService
+    from da_core.errors import ApiFailure
+    from da_core.materials_domain import PinReceipt
+    from da_core.notification_events import emit_partner_overdue
+    from da_core.order_service import OrderService
+    from da_core.orders_domain import Actor, OrderDraft, VerifiedParty
+    from da_core.partner_domain import PartnerTaskDraft
+    from da_core.partner_models import partner_task_submissions
+    from da_core.partner_service import PartnerTaskService
+
+    staff = Actor(
+        uuid4(),
+        "employee",
+        frozenset(
+            {
+                "orders.read",
+                "orders.internal.read",
+                "orders.write",
+                "orders.participants.manage",
+                "orders.partner_tasks.read",
+                "orders.partner_tasks.manage",
+            }
+        ),
+    )
+    perms = frozenset(
+        {
+            "orders.read",
+            "orders.partner_tasks.read",
+            "orders.partner_tasks.execute",
+            "orders.documents.read",
+            "files.read",
+        }
+    )
+    partner = Actor(uuid4(), "partner", perms)
+    outsider = Actor(uuid4(), "partner", perms)
+
+    async def scenario() -> None:
+        engine = runtime_engine()
+        assert engine is not None
+        storage = AsyncMock()
+        try:
+            orders = OrderService(engine, ZoneInfo("Europe/Moscow"))
+            tasks = PartnerTaskService(engine, lambda: datetime.now(UTC), storage)
+            created = await orders.create(
+                staff,
+                "m6-partner-order-001",
+                OrderDraft(title="M6 task"),
+                uuid4(),
+                verified_parties=[
+                    VerifiedParty(partner.id, "partner"),
+                    VerifiedParty(outsider.id, "partner"),
+                ],
+            )
+            oid = UUID(created.data["id"])
+            party = VerifiedParty(partner.id, "partner")
+            draft = PartnerTaskDraft(partner_id=partner.id, title="Работа", requires_material=False)
+            task = await tasks.create(staff, oid, draft, party, "m6-partner-create-01", uuid4())
+            assert (await tasks.list_tasks(partner, None, 1, 20))["totalItems"] == 1
+            assert (await tasks.list_tasks(outsider, None, 1, 20))["totalItems"] == 0
+            with pytest.raises(ApiFailure) as denied:
+                await tasks.get(outsider, oid, task.id)
+            assert denied.value.status == 404
+            accepted = await tasks.command(
+                partner, oid, task.id, "accept", "m6-partner-accept-01", task.tag, uuid4()
+            )
+            with pytest.raises(ApiFailure) as error:
+                await tasks.command(
+                    partner, oid, task.id, "submit", "m6-partner-empty-001", accepted.tag, uuid4()
+                )
+            assert error.value.status == 409
+            submitted = await tasks.command(
+                partner,
+                oid,
+                task.id,
+                "submit",
+                "m6-partner-submit-01",
+                accepted.tag,
+                uuid4(),
+                result_text="Первая сдача",
+            )
+            repeated = await tasks.command(
+                partner,
+                oid,
+                task.id,
+                "submit",
+                "m6-partner-submit-01",
+                accepted.tag,
+                uuid4(),
+                result_text="Первая сдача",
+            )
+            assert submitted == repeated
+            rework = await tasks.command(
+                staff,
+                oid,
+                task.id,
+                "review.rework",
+                "m6-partner-rework-01",
+                submitted.tag,
+                uuid4(),
+                reason="Нужно уточнить",
+            )
+            again = await tasks.command(
+                partner, oid, task.id, "accept", "m6-partner-accept-02", rework.tag, uuid4()
+            )
+            second = await tasks.command(
+                partner,
+                oid,
+                task.id,
+                "submit",
+                "m6-partner-submit-02",
+                again.tag,
+                uuid4(),
+                result_text="Вторая сдача",
+            )
+            async with engine.connect() as conn:
+                count = await conn.scalar(
+                    select(func.count())
+                    .select_from(partner_task_submissions)
+                    .where(partner_task_submissions.c.task_id == task.id)
+                )
+                assert count == 2
+            assert storage.lookup_pin.await_count == 0  # text-only result needs no B.
+            await tasks.command(
+                staff,
+                oid,
+                task.id,
+                "withdraw",
+                "m6-partner-withdraw-1",
+                second.tag,
+                uuid4(),
+                reason="Отзыв",
+            )
+            assert (await tasks.list_tasks(partner, None, 1, 20))["totalItems"] == 0
+            with pytest.raises(ApiFailure) as denied:
+                await tasks.get(partner, oid, task.id)
+            assert denied.value.status == 404
+            material = await tasks.create(
+                staff,
+                oid,
+                PartnerTaskDraft(partner_id=partner.id, title="Материал", requires_material=True),
+                party,
+                "m6-partner-material-1",
+                uuid4(),
+            )
+            started = await tasks.command(
+                partner, oid, material.id, "accept", "m6-partner-material-2", material.tag, uuid4()
+            )
+            with pytest.raises(ApiFailure) as error:
+                await tasks.command(
+                    partner,
+                    oid,
+                    material.id,
+                    "submit",
+                    "m6-partner-material-3",
+                    started.tag,
+                    uuid4(),
+                    result_text="Без файла",
+                )
+            assert error.value.status == 409
+
+            started = await tasks.patch(
+                staff,
+                oid,
+                material.id,
+                {"deadline_date": date(2020, 1, 1)},
+                "m6-partner-deadline",
+                started.tag,
+                uuid4(),
+            )
+            async with engine.begin() as conn:
+                overdue = await emit_partner_overdue(
+                    conn, oid, material.id, datetime.now(UTC), ZoneInfo("Europe/Moscow")
+                )
+                repeat = await emit_partner_overdue(
+                    conn, oid, material.id, datetime.now(UTC), ZoneInfo("Europe/Moscow")
+                )
+                assert overdue is not None and repeat == overdue
+
+            async def refresh(token):
+                assert token == "fixture-partner"
+                return partner
+
+            async def pin(intent, token):
+                assert token == "fixture-partner"
+                receipt = PinReceipt(
+                    link_id=intent.id,
+                    file_id=intent.file_id,
+                    version_id=intent.version_id,
+                    size=5000,
+                    sha256="b" * 64,
+                    ready=True,
+                    visibility="external",
+                    name="result.pdf",
+                )
+                storage.lookup_pin.return_value = receipt
+                return receipt
+
+            storage.pin.side_effect = pin
+            documents = DocumentService(
+                engine, lambda: datetime.now(UTC), storage, refresh, material.id
+            )
+            pinned = await documents.attach_partner_result(
+                partner, oid, uuid4(), uuid4(), "m6-partner-result-pin", uuid4(), "fixture-partner"
+            )
+            assert (
+                pinned.intent.state == "active"
+                and pinned.intent.visibility.partner_task_id == material.id
+            )
+            listing = await documents.list_links(partner, oid, 1, 20, None, material.id)
+            assert listing["totalItems"] == 1
+            with pytest.raises(ApiFailure) as denied:
+                await documents.list_links(outsider, oid, 1, 20, None, material.id)
+            assert denied.value.status == 404
+            with pytest.raises(ApiFailure) as denied:
+                await orders.get(partner, oid)
+            assert denied.value.status == 404
+            submitted_file = await tasks.command(
+                partner,
+                oid,
+                material.id,
+                "submit",
+                "m6-partner-file-submit",
+                started.tag,
+                uuid4(),
+                result_links=[pinned.intent.id],
+            )
+            assert submitted_file.state == "submitted"
+
+        finally:
+            await engine.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_m6_inquiry_before_order_ownership_clarification_and_link(local_db) -> None:
+    from datetime import UTC, datetime
+    from uuid import UUID
+    from zoneinfo import ZoneInfo
+
+    from sqlalchemy import func, select
+
+    from da_core.db import runtime_engine
+    from da_core.errors import ApiFailure
+    from da_core.inquiry_domain import InquiryDraft
+    from da_core.inquiry_models import inquiry_history
+    from da_core.inquiry_service import InquiryService
+    from da_core.order_service import OrderService
+    from da_core.orders_domain import Actor, OrderDraft, VerifiedParty
+    from da_core.workspace_service import NotificationService
+
+    customer = Actor(
+        uuid4(),
+        "client",
+        frozenset(
+            {
+                "inquiries.read",
+                "inquiries.write",
+                "orders.read",
+                "notifications.read",
+                "notifications.write",
+            }
+        ),
+    )
+    other = Actor(uuid4(), "client", customer.permissions)
+    staff = Actor(
+        uuid4(),
+        "employee",
+        frozenset(
+            {
+                "inquiries.read",
+                "inquiries.triage",
+                "notifications.read",
+                "notifications.write",
+                "orders.read",
+                "orders.internal.read",
+                "orders.write",
+                "orders.participants.manage",
+            }
+        ),
+    )
+    other_staff = Actor(uuid4(), "employee", staff.permissions)
+
+    async def scenario() -> None:
+        engine = runtime_engine()
+        assert engine is not None
+        try:
+            inquiries = InquiryService(engine, lambda: datetime.now(UTC))
+            orders = OrderService(engine, ZoneInfo("Europe/Moscow"))
+            draft = InquiryDraft(title="Печать", text="Нужен макет")
+            item = await inquiries.create(customer, draft, "m6-inquiry-create-01", uuid4())
+            assert item.state == "new" and not item.linked_order_id
+            replay = await inquiries.create(customer, draft, "m6-inquiry-create-01", uuid4())
+            assert replay == item
+            assert (await inquiries.list(other, 1, 20))["totalItems"] == 0
+            assert (await inquiries.list(staff, 1, 20))["totalItems"] >= 1
+            accepted = await inquiries.command(
+                staff, item.id, "accept", "m6-inquiry-accept-01", item.tag, uuid4()
+            )
+            with pytest.raises(ApiFailure) as denied:
+                await inquiries.get(other_staff, item.id)
+            assert denied.value.status == 404
+            clarify = await inquiries.command(
+                staff,
+                item.id,
+                "clarify",
+                "m6-inquiry-clarify-1",
+                accepted.tag,
+                uuid4(),
+                text="Уточните размер",
+            )
+            reply = await inquiries.command(
+                customer, item.id, "reply", "m6-inquiry-reply-001", clarify.tag, uuid4(), text="А4"
+            )
+            assert reply.state == "accepted"
+            wrong = await orders.create(
+                staff,
+                "m6-inquiry-wrong-order",
+                OrderDraft(title="Чужой"),
+                uuid4(),
+                verified_parties=[VerifiedParty(other.id, "client")],
+            )
+            with pytest.raises(ApiFailure) as denied:
+                await inquiries.command(
+                    staff,
+                    item.id,
+                    "link",
+                    "m6-inquiry-wrong-link",
+                    reply.tag,
+                    uuid4(),
+                    order_id=UUID(wrong.data["id"]),
+                )
+            assert denied.value.status == 404
+            right = await orders.create(
+                staff,
+                "m6-inquiry-right-order",
+                OrderDraft(title="Верный"),
+                uuid4(),
+                verified_parties=[VerifiedParty(customer.id, "client")],
+            )
+            linked = await inquiries.command(
+                staff,
+                item.id,
+                "link",
+                "m6-inquiry-right-link",
+                reply.tag,
+                uuid4(),
+                order_id=UUID(right.data["id"]),
+            )
+            assert linked.state == "linked"
+            _, view = await inquiries.get(customer, item.id)
+            assert view["linkedOrderId"] == right.data["id"]
+            assert "customerId" not in view
+            notices = NotificationService(engine, lambda: datetime.now(UTC))
+            for _ in range(10):
+                if not await notices.deliver():
+                    break
+            customer_events = await notices.list_notifications(customer, 1, 100)
+            assert customer_events["totalItems"] == 3
+            assert all(
+                e["inquiryId"] == str(item.id) and e["orderId"] is None
+                for e in customer_events["data"]
+            )
+            assert (await notices.list_notifications(staff, 1, 100))["totalItems"] == 1
+            event = UUID(customer_events["data"][0]["id"])
+            await notices.mark_read(customer, event, read=True)
+            assert (await notices.list_notifications(customer, 1, 100, unread=True))[
+                "totalItems"
+            ] == 2
+            revoked = Actor(customer.id, "client", customer.permissions - {"inquiries.read"})
+            assert (await notices.list_notifications(revoked, 1, 100))["totalItems"] == 0
+
+            async with engine.connect() as conn:
+                count = await conn.scalar(
+                    select(func.count())
+                    .select_from(inquiry_history)
+                    .where(inquiry_history.c.inquiry_id == item.id)
+                )
+                assert count == 5
+            with pytest.raises(ApiFailure) as denied:
+                await inquiries.get(other, item.id)
+            assert denied.value.status == 404
+        finally:
+            await engine.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_m6_http_roles_preferences_inquiry_and_partner_scope(local_db, tmp_path) -> None:
+    import yaml
+    from test_contract import CONTRACT, validate_response
+
+    contract = yaml.safe_load(CONTRACT.read_text())
+    ids = {name: str(uuid4()) for name in ("staff", "client", "other", "partner")}
+    staff_permissions = [
+        "orders.read",
+        "orders.internal.read",
+        "orders.write",
+        "orders.participants.manage",
+        "orders.partner_tasks.read",
+        "orders.partner_tasks.manage",
+        "inquiries.read",
+        "inquiries.triage",
+        "workspace.preferences.read",
+        "workspace.preferences.write",
+        "notifications.read",
+        "notifications.write",
+    ]
+    roles = {
+        "staff": ("employee", staff_permissions),
+        "client": (
+            "client",
+            [
+                "orders.read",
+                "inquiries.read",
+                "inquiries.write",
+                "workspace.preferences.read",
+                "workspace.preferences.write",
+                "notifications.read",
+                "notifications.write",
+            ],
+        ),
+        "other": ("client", ["orders.read", "inquiries.read", "inquiries.write"]),
+        "partner": (
+            "partner",
+            ["orders.read", "orders.partner_tasks.read", "orders.partner_tasks.execute"],
+        ),
+    }
+
+    def d_response(request):
+        token = request.headers.get("Authorization", "").removeprefix("Bearer ")
+        if request.url.path.startswith("/internal/v1/users/"):
+            uid = request.url.path.split("/")[4]
+            name = next(k for k, v in ids.items() if v == uid)
+            return httpx.Response(200, json={"id": uid, "kind": roles[name][0], "enabled": True})
+        kind, perms = roles[token]
+        if request.url.path == "/api/v1/auth/me":
+            return httpx.Response(
+                200,
+                json={
+                    "user": {
+                        "id": ids[token],
+                        "enabled": True,
+                        "kind": kind,
+                        "login": token,
+                        "displayName": token,
+                        "roleIds": [],
+                    },
+                    "permissions": perms,
+                },
+            )
+        assert request.url.path == "/internal/v1/auth/check"
+        return httpx.Response(
+            200,
+            json={"allowed": json.loads(request.content)["action"] in perms, "userId": ids[token]},
+        )
+
+    def headers(name, key=False, tag=None):
+        value = {"Authorization": "Bearer " + name}
+        if key:
+            value["Idempotency-Key"] = str(uuid4())
+        if tag:
+            value["If-Match"] = tag
+        return value
+
+    with TestClient(
+        create_app(
+            tmp_path, auth_transport=httpx.MockTransport(d_response), run_outbox_worker=False
+        )
+    ) as client:
+        for route in (
+            "/api/v1/inquiries",
+            "/api/v1/partner-tasks",
+            "/api/v1/me/preferences",
+            "/api/v1/me/notifications",
+        ):
+            assert client.get(route).status_code == 401
+        pref = client.get("/api/v1/me/preferences", headers=headers("client"))
+        assert pref.status_code == 200, pref.text
+        validate_response(contract, "/api/v1/me/preferences", "get", 200, pref.json())
+        updated = client.put(
+            "/api/v1/me/preferences",
+            json={"order": ["history"], "collapsed": [], "sidebarCollapsed": True},
+            headers=headers("client", tag=pref.headers["etag"]),
+        )
+        assert updated.status_code == 200, updated.text
+        assert updated.json()["data"]["sidebarCollapsed"] is True
+        assert (
+            client.get("/api/v1/me/preferences", headers=headers("staff")).json()["revision"] == 0
+        )
+        created = client.post(
+            "/api/v1/inquiries",
+            json={"title": "Fixture", "text": "Нужна печать"},
+            headers=headers("client", True),
+        )
+        assert created.status_code == 201, created.text
+        validate_response(contract, "/api/v1/inquiries", "post", 201, created.json())
+        inquiry = created.json()["id"]
+        assert (
+            client.get(f"/api/v1/inquiries/{inquiry}", headers=headers("other")).status_code == 404
+        )
+        assert (
+            client.post(
+                f"/api/v1/inquiries/{inquiry}/actions",
+                json={"action": "accept"},
+                headers=headers("other", True, created.headers["etag"]),
+            ).status_code
+            == 403
+        )
+        accepted = client.post(
+            f"/api/v1/inquiries/{inquiry}/actions",
+            json={"action": "accept"},
+            headers=headers("staff", True, created.headers["etag"]),
+        )
+        assert accepted.status_code == 200, accepted.text
+        order = client.post(
+            "/api/v1/orders",
+            json={"title": "Partner fixture", "partnerIds": [ids["partner"]]},
+            headers=headers("staff", True),
+        )
+        assert order.status_code == 201, order.text
+        oid = order.json()["id"]
+        assert client.get(f"/api/v1/orders/{oid}", headers=headers("partner")).status_code == 404
+        path = f"/api/v1/orders/{oid}/partner-tasks"
+        task = client.post(
+            path,
+            json={"title": "External task", "partnerId": ids["partner"], "requiresMaterial": False},
+            headers=headers("staff", True),
+        )
+        assert task.status_code == 201, task.text
+        validate_response(contract, "/api/v1/orders/{id}/partner-tasks", "post", 201, task.json())
+        tid = task.json()["id"]
+        own = client.get("/api/v1/partner-tasks", headers=headers("partner"))
+        assert own.status_code == 200, own.text
+        assert own.json()["totalItems"] == 1 and own.json()["data"][0]["id"] == tid
+        assert "partnerId" not in own.json()["data"][0]
+        assert client.get(f"/api/v1/orders/{oid}", headers=headers("partner")).status_code == 404
+        accepted_task = client.post(
+            path + f"/{tid}/actions",
+            json={"action": "accept"},
+            headers=headers("partner", True, task.headers["etag"]),
+        )
+        assert accepted_task.status_code == 200, accepted_task.text
+        submit = client.post(
+            path + f"/{tid}/actions",
+            json={"action": "submit", "resultText": "Готово"},
+            headers=headers("partner", True, accepted_task.headers["etag"]),
+        )
+        assert submit.status_code == 200, submit.text
