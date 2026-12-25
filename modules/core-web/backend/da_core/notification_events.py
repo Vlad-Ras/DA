@@ -109,7 +109,7 @@ async def emit_stage_overdue(
                     orders.c.deleted_at.is_(None),
                     orders.c.archived_at.is_(None),
                 )
-                .with_for_update()
+                .with_for_update(skip_locked=True)
             )
         )
         .mappings()
@@ -126,7 +126,7 @@ async def emit_stage_overdue(
                     order_stages.c.id == stage_id,
                     order_stages.c.retired_at.is_(None),
                 )
-                .with_for_update()
+                .with_for_update(skip_locked=True)
             )
         )
         .mappings()

@@ -24,6 +24,7 @@ from da_core.db import database_ready, runtime_engine
 from da_core.errors import ApiFailure, error, unavailable
 from da_core.file_storage import FileStorageClient
 from da_core.material_api import build_material_router
+from da_core.notification_worker import run_notifications
 from da_core.order_api import build_router
 from da_core.order_service import OrderService
 from da_core.production_api import build_production_router
@@ -55,14 +56,18 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
-        task = None
-        if engine is not None and run_outbox_worker and auth.service_token and auth.url:
-            task = asyncio.create_task(deliver_loop(engine, auth))
+        tasks = []
+        if engine is not None and run_outbox_worker:
+            if auth.service_token and auth.url:
+                tasks.append(asyncio.create_task(deliver_loop(engine, auth)))
+            if order_service is not None:
+                tasks.append(asyncio.create_task(run_notifications(engine, order_service.timezone)))
         try:
             yield
         finally:
-            if task is not None:
+            for task in tasks:
                 task.cancel()
+            for task in tasks:
                 with suppress(asyncio.CancelledError):
                     await task
             if engine is not None:
