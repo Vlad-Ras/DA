@@ -1,0 +1,11 @@
+[Unit]
+Description=Check DA develop every 60 seconds
+
+[Timer]
+OnStartupSec=60s
+OnUnitInactiveSec=60s
+AccuracySec=1s
+Unit=da-deploy.service
+
+[Install]
+WantedBy=timers.target
