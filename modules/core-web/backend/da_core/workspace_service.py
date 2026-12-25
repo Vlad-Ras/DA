@@ -127,6 +127,19 @@ def inbox_scope(actor: Actor) -> ColumnElement[bool]:
     kinds: list[ColumnElement[bool]] = []
     comment_access: ColumnElement[bool]
     doc_access: ColumnElement[bool]
+    order_kinds = [
+        kind
+        for kind in ("order.assignment.update", "order.deadline.update", "order.overdue")
+        if audience_allowed(actor, audience, kind)
+    ]
+    if order_kinds:
+        kinds.append(
+            and_(
+                notification_outbox.c.kind.in_(order_kinds),
+                notification_outbox.c.object_id == notification_outbox.c.order_id,
+                notification_outbox.c.partner_task_id.is_(None),
+            )
+        )
     if audience_allowed(actor, audience, "comment.create"):
         if actor.internal:
             comment_access = order_comments.c.audience.in_(("internal", "client", "partner"))

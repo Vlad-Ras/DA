@@ -2300,7 +2300,12 @@ def test_m6_personal_preferences_recipient_dedup_and_current_scope(local_db) -> 
             assert visible["totalItems"] == 1
             assert visible["data"][0]["kind"] == "comment.create"
             assert "staff-only" not in repr(visible)
-            assert (await notices.list_notifications(recipient, 1, 100))["totalItems"] == 2
+            staff_notices = await notices.list_notifications(recipient, 1, 100)
+            assert staff_notices["totalItems"] == 3
+            assert {e["kind"] for e in staff_notices["data"]} == {
+                "comment.create",
+                "order.assignment.update",
+            }
             assert (await notices.list_notifications(stranger, 1, 100))["totalItems"] == 0
             unknown = UUID(visible["data"][0]["id"])
             with pytest.raises(ApiFailure) as error:
@@ -2883,3 +2888,135 @@ def test_m6_http_roles_preferences_inquiry_and_partner_scope(local_db, tmp_path)
             headers=headers("partner", True, accepted_task.headers["etag"]),
         )
         assert submit.status_code == 200, submit.text
+
+
+def test_order_assignment_deadline_notifications_atomic_and_current_scope(local_db) -> None:
+    from datetime import UTC, date, datetime
+    from uuid import UUID
+    from zoneinfo import ZoneInfo
+
+    from da_core.db import runtime_engine
+    from da_core.errors import ApiFailure
+    from da_core.notification_events import emit_order_overdue
+    from da_core.order_service import OrderService
+    from da_core.orders_domain import Actor, OrderDraft, OrderPatch, VerifiedParty
+    from da_core.workspace_service import NotificationService
+
+    common = frozenset({"orders.read", "notifications.read", "notifications.write"})
+    internal = common | {"orders.internal.read"}
+    owner = Actor(uuid4(), "employee", internal | {"orders.write", "orders.participants.manage"})
+    first = Actor(uuid4(), "employee", internal)
+    second = Actor(uuid4(), "employee", internal)
+    client = Actor(uuid4(), "client", common)
+    stranger = Actor(uuid4(), "employee", internal)
+    partner = Actor(uuid4(), "partner", internal | {"orders.partner_tasks.read"})
+    zone = ZoneInfo("Europe/Moscow")
+
+    async def scenario() -> None:
+        engine = runtime_engine()
+        assert engine is not None
+        clock = datetime(2031, 1, 1, 10, tzinfo=UTC)
+        service = OrderService(engine, zone, clock=lambda: clock)
+        inbox = NotificationService(engine, lambda: datetime(2031, 1, 4, tzinfo=UTC))
+
+        async def deliver() -> None:
+            for _ in range(100):
+                if not await inbox.deliver():
+                    break
+
+        async def kinds(actor: Actor) -> list[str]:
+            return sorted(
+                x["kind"] for x in (await inbox.list_notifications(actor, 1, 100))["data"]
+            )
+
+        try:
+            parties = [
+                VerifiedParty(first.id, "employee"),
+                VerifiedParty(client.id, "client"),
+                VerifiedParty(partner.id, "partner"),
+            ]
+            draft = OrderDraft(title="Срок и ответственный", deadline_date=date(2031, 1, 1))
+            created = await service.create(
+                owner, "notice-order-create-001", draft, uuid4(), verified_parties=parties
+            )
+            replay = await service.create(
+                owner, "notice-order-create-001", draft, uuid4(), verified_parties=parties
+            )
+            assert replay.data["id"] == created.data["id"]
+            oid = UUID(created.data["id"])
+            await deliver()
+            assert await kinds(first) == ["order.assignment.update"]
+            assert await kinds(client) == []
+            before = datetime(2031, 1, 1, 20, 59, tzinfo=UTC)
+            after = datetime(2031, 1, 1, 21, 0, tzinfo=UTC)
+            async with engine.begin() as conn:
+                assert await emit_order_overdue(conn, oid, before, zone) is None
+                assert await emit_order_overdue(conn, oid, after, zone) is not None
+                assert await emit_order_overdue(conn, oid, after, zone) is not None
+            await deliver()
+            assert await kinds(first) == ["order.assignment.update", "order.overdue"]
+            assert await kinds(client) == ["order.overdue"]
+            replacement = [
+                VerifiedParty(second.id, "employee"),
+                VerifiedParty(client.id, "client"),
+                VerifiedParty(partner.id, "partner"),
+            ]
+            patch = OrderPatch(deadline_date=date(2031, 1, 2))
+            with pytest.raises(ApiFailure) as denied:
+                await service.patch(
+                    owner,
+                    oid,
+                    "notice-order-stale-001",
+                    '"stale"',
+                    patch,
+                    uuid4(),
+                    verified_parties=replacement,
+                )
+            assert denied.value.status == 412
+            changed = await service.patch(
+                owner,
+                oid,
+                "notice-order-change-001",
+                created.etag,
+                patch,
+                uuid4(),
+                verified_parties=replacement,
+            )
+            repeated = await service.patch(
+                owner,
+                oid,
+                "notice-order-change-001",
+                created.etag,
+                patch,
+                uuid4(),
+                verified_parties=replacement,
+            )
+            assert changed.etag == repeated.etag
+            await deliver()
+            assert await kinds(first) == []  # revoked membership hides earlier messages
+            assert await kinds(second) == ["order.assignment.update", "order.deadline.update"]
+            assert await kinds(client) == ["order.deadline.update", "order.overdue"]
+            assert await kinds(stranger) == []
+            assert await kinds(partner) == []
+            revoked = Actor(second.id, "employee", internal - {"orders.read"})
+            assert await kinds(revoked) == []
+            async with engine.begin() as conn:
+                assert await emit_order_overdue(conn, oid, after, zone) is None
+                next_due = datetime(2031, 1, 2, 21, tzinfo=UTC)
+                await emit_order_overdue(conn, oid, next_due, zone)
+                await emit_order_overdue(conn, oid, next_due, zone)
+            await deliver()
+            assert await kinds(second) == [
+                "order.assignment.update",
+                "order.deadline.update",
+                "order.overdue",
+            ]
+            assert await kinds(client) == [
+                "order.deadline.update",
+                "order.overdue",
+                "order.overdue",
+            ]
+        finally:
+            await engine.dispose()
+
+    asyncio.run(scenario())

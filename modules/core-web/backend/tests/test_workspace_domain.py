@@ -51,3 +51,19 @@ def test_calendar_deadline_uses_organization_timezone() -> None:
     assert deadline_overdue(after, tz, None, date(2026, 12, 25))
     assert not deadline_overdue(before, tz, before, None)
     assert deadline_overdue(after, tz, before, None)
+
+
+def test_order_notices_do_not_expose_internal_assignments_or_partner_orders() -> None:
+    common = frozenset({"orders.read", "notifications.read"})
+    staff = Actor(uuid4(), "employee", common | {"orders.internal.read"})
+    client = Actor(uuid4(), "client", common)
+    partner = Actor(uuid4(), "partner", common | {"orders.partner_tasks.read"})
+    assert audience_allowed(staff, "internal", "order.assignment.update")
+    assert not audience_allowed(client, "client", "order.assignment.update")
+    for kind in ("order.deadline.update", "order.overdue"):
+        assert audience_allowed(staff, "internal", kind)
+        assert audience_allowed(client, "client", kind)
+        assert not audience_allowed(partner, "partner", kind)
+        assert not audience_allowed(
+            Actor(client.id, client.kind, common - {"orders.read"}), "client", kind
+        )

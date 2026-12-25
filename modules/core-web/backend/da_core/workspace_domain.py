@@ -47,6 +47,8 @@ def source_permission(kind: str) -> str | None:
         return "comments.read"
     if kind in {"document.approval", "document.confirm", "document.retire"}:
         return "orders.documents.read"
+    if kind in {"order.assignment.update", "order.deadline.update", "order.overdue"}:
+        return "orders.read"
     if kind in {"stage.assign", "stage.deadline.update", "stage.overdue"}:
         return "orders.internal.read"
     if kind in (
@@ -78,6 +80,12 @@ def audience_allowed(actor: Actor, audience: Audience, kind: str) -> bool:
     if not permission or not {permission, "notifications.read"} <= actor.permissions:
         return False
     if kind.startswith("inquiry."):
+        return (actor.internal and audience == "internal") or (
+            actor.kind == "client" and audience == "client"
+        )
+    if kind == "order.assignment.update":
+        return actor.full_view and audience == "internal"
+    if kind in {"order.deadline.update", "order.overdue"}:
         return (actor.internal and audience == "internal") or (
             actor.kind == "client" and audience == "client"
         )
