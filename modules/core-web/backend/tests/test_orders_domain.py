@@ -101,6 +101,7 @@ def test_m2_migration_compiles_postgresql_ddl() -> None:
     from sqlalchemy.dialects import postgresql
     from sqlalchemy.schema import CreateTable
 
+    from da_core.inquiry_models import inquiries
     from da_core.material_models import document_links
     from da_core.order_models import metadata
     from da_core.partner_models import partner_tasks
@@ -118,6 +119,7 @@ def test_m2_migration_compiles_postgresql_ddl() -> None:
         importlib.import_module("da_core.migrations.versions.0004_m5").upgrade()
         importlib.import_module("da_core.migrations.versions.0005_m6").upgrade()
         importlib.import_module("da_core.migrations.versions.0006_partner_tasks").upgrade()
+        importlib.import_module("da_core.migrations.versions.0007_inquiries").upgrade()
     ddl = output.getvalue()
     assert "CREATE TABLE da_core.orders" in ddl
     assert "ALTER TABLE da_core.idempotency_keys" in ddl
@@ -136,6 +138,8 @@ def test_m2_migration_compiles_postgresql_ddl() -> None:
     assert "immutable_notification_target_insert" in ddl
     assert notification_inbox in metadata.sorted_tables
     assert partner_tasks in metadata.sorted_tables
+    assert inquiries in metadata.sorted_tables
+    assert "num_nonnulls(object_id,order_id,inquiry_id)=1" in ddl
     assert "document_task_version_identity" in ddl
     assert "CREATE TABLE da_core.partner_task_submissions" in ddl
     assert document_links in metadata.sorted_tables

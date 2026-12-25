@@ -97,6 +97,7 @@ idempotency = Table(
         "object_id", UUID(as_uuid=True), ForeignKey("da_core.workflow_templates.id"), nullable=True
     ),
     Column("order_id", UUID(as_uuid=True), ForeignKey("da_core.orders.id"), nullable=True),
+    Column("inquiry_id", UUID(as_uuid=True), ForeignKey("da_core.inquiries.id"), nullable=True),
     Column("response", JSONB, nullable=False),
     Column("etag", String(256), nullable=False),
     Column("created_at", DateTime(timezone=True), nullable=False, server_default=func.now()),

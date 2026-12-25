@@ -32,6 +32,7 @@ from sqlalchemy.sql.elements import ColumnElement
 
 from da_core.errors import ApiFailure, etag_check, forbidden, not_found
 from da_core.idempotency import Reservation, reserve
+from da_core.inquiry_models import inquiries
 from da_core.material_models import document_links, order_comments
 from da_core.models import idempotency, outbox
 from da_core.order_models import (
@@ -1210,6 +1211,17 @@ class OrderService:
                     or has_relation
                     or has_stage
                     or has_materials
+                    or bool(
+                        await conn.scalar(
+                            select(
+                                exists(
+                                    select(inquiries.c.id).where(
+                                        inquiries.c.linked_order_id == order_id
+                                    )
+                                )
+                            )
+                        )
+                    )
                     or bool(
                         await conn.scalar(
                             select(

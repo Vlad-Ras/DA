@@ -2470,3 +2470,124 @@ def test_m6_partner_task_results_rework_and_revocation(local_db) -> None:
             await engine.dispose()
 
     asyncio.run(scenario())
+
+
+def test_m6_inquiry_before_order_ownership_clarification_and_link(local_db) -> None:
+    from datetime import UTC, datetime
+    from uuid import UUID
+    from zoneinfo import ZoneInfo
+
+    from sqlalchemy import func, select
+
+    from da_core.db import runtime_engine
+    from da_core.errors import ApiFailure
+    from da_core.inquiry_domain import InquiryDraft
+    from da_core.inquiry_models import inquiry_history
+    from da_core.inquiry_service import InquiryService
+    from da_core.order_service import OrderService
+    from da_core.orders_domain import Actor, OrderDraft, VerifiedParty
+
+    customer = Actor(
+        uuid4(), "client", frozenset({"inquiries.read", "inquiries.write", "orders.read"})
+    )
+    other = Actor(uuid4(), "client", customer.permissions)
+    staff = Actor(
+        uuid4(),
+        "employee",
+        frozenset(
+            {
+                "inquiries.read",
+                "inquiries.triage",
+                "orders.read",
+                "orders.internal.read",
+                "orders.write",
+                "orders.participants.manage",
+            }
+        ),
+    )
+    other_staff = Actor(uuid4(), "employee", staff.permissions)
+
+    async def scenario() -> None:
+        engine = runtime_engine()
+        assert engine is not None
+        try:
+            inquiries = InquiryService(engine, lambda: datetime.now(UTC))
+            orders = OrderService(engine, ZoneInfo("Europe/Moscow"))
+            draft = InquiryDraft(title="Печать", text="Нужен макет")
+            item = await inquiries.create(customer, draft, "m6-inquiry-create-01", uuid4())
+            assert item.state == "new" and not item.linked_order_id
+            replay = await inquiries.create(customer, draft, "m6-inquiry-create-01", uuid4())
+            assert replay == item
+            assert (await inquiries.list(other, 1, 20))["totalItems"] == 0
+            assert (await inquiries.list(staff, 1, 20))["totalItems"] >= 1
+            accepted = await inquiries.command(
+                staff, item.id, "accept", "m6-inquiry-accept-01", item.tag, uuid4()
+            )
+            with pytest.raises(ApiFailure) as denied:
+                await inquiries.get(other_staff, item.id)
+            assert denied.value.status == 404
+            clarify = await inquiries.command(
+                staff,
+                item.id,
+                "clarify",
+                "m6-inquiry-clarify-1",
+                accepted.tag,
+                uuid4(),
+                text="Уточните размер",
+            )
+            reply = await inquiries.command(
+                customer, item.id, "reply", "m6-inquiry-reply-001", clarify.tag, uuid4(), text="А4"
+            )
+            assert reply.state == "accepted"
+            wrong = await orders.create(
+                staff,
+                "m6-inquiry-wrong-order",
+                OrderDraft(title="Чужой"),
+                uuid4(),
+                verified_parties=[VerifiedParty(other.id, "client")],
+            )
+            with pytest.raises(ApiFailure) as denied:
+                await inquiries.command(
+                    staff,
+                    item.id,
+                    "link",
+                    "m6-inquiry-wrong-link",
+                    reply.tag,
+                    uuid4(),
+                    order_id=UUID(wrong.data["id"]),
+                )
+            assert denied.value.status == 404
+            right = await orders.create(
+                staff,
+                "m6-inquiry-right-order",
+                OrderDraft(title="Верный"),
+                uuid4(),
+                verified_parties=[VerifiedParty(customer.id, "client")],
+            )
+            linked = await inquiries.command(
+                staff,
+                item.id,
+                "link",
+                "m6-inquiry-right-link",
+                reply.tag,
+                uuid4(),
+                order_id=UUID(right.data["id"]),
+            )
+            assert linked.state == "linked"
+            _, view = await inquiries.get(customer, item.id)
+            assert view["linkedOrderId"] == right.data["id"]
+            assert "customerId" not in view
+            async with engine.connect() as conn:
+                count = await conn.scalar(
+                    select(func.count())
+                    .select_from(inquiry_history)
+                    .where(inquiry_history.c.inquiry_id == item.id)
+                )
+                assert count == 5
+            with pytest.raises(ApiFailure) as denied:
+                await inquiries.get(other, item.id)
+            assert denied.value.status == 404
+        finally:
+            await engine.dispose()
+
+    asyncio.run(scenario())

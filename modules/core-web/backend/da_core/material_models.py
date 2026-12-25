@@ -237,7 +237,11 @@ notification_outbox = Table(
     "notification_outbox",
     metadata,
     Column("event_id", UUID(as_uuid=True), primary_key=True),
-    Column("order_id", UUID(as_uuid=True), ForeignKey("da_core.orders.id"), nullable=False),
+    Column("order_id", UUID(as_uuid=True), ForeignKey("da_core.orders.id"), nullable=True),
+    Column("inquiry_id", UUID(as_uuid=True), ForeignKey("da_core.inquiries.id"), nullable=True),
+    Column(
+        "partner_task_id", UUID(as_uuid=True), ForeignKey("da_core.partner_tasks.id"), nullable=True
+    ),
     Column("object_id", UUID(as_uuid=True), nullable=False),
     Column("actor_id", UUID(as_uuid=True), nullable=False),
     Column("kind", String(64), nullable=False),
