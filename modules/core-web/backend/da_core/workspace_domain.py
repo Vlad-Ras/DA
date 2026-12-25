@@ -49,18 +49,51 @@ def source_permission(kind: str) -> str | None:
         return "orders.documents.read"
     if kind in {"stage.assign", "stage.deadline.update", "stage.overdue"}:
         return "orders.internal.read"
+    if kind in (
+        "partner_task.assign",
+        "partner_task.accept",
+        "partner_task.decline",
+        "partner_task.submit",
+        "partner_task.review.complete",
+        "partner_task.review.rework",
+        "partner_task.deadline.update",
+    ):
+        return "orders.partner_tasks.read"
+    if kind in (
+        "inquiry.create",
+        "inquiry.accept",
+        "inquiry.reject",
+        "inquiry.clarify",
+        "inquiry.reply",
+        "inquiry.link",
+    ):
+        return "inquiries.read"
     return None
 
 
 def audience_allowed(actor: Actor, audience: Audience, kind: str) -> bool:
     permission = source_permission(kind)
-    if not permission or not {permission, "orders.read", "notifications.read"} <= actor.permissions:
+    if not permission or not {permission, "notifications.read"} <= actor.permissions:
+        return False
+    if kind.startswith("inquiry."):
+        return (actor.internal and audience == "internal") or (
+            actor.kind == "client" and audience == "client"
+        )
+    if actor.kind == "partner":
+        return (
+            audience == "partner"
+            and "orders.partner_tasks.read" in actor.permissions
+            and not kind.startswith("stage.")
+        )
+    if "orders.read" not in actor.permissions:
         return False
     if actor.internal:
         return actor.full_view and audience == "internal"
-    if actor.kind == "client":
-        return audience == "client" and not kind.startswith("stage.")
-    return False  # Actual partner task authorization is a separate integration.
+    return (
+        actor.kind == "client"
+        and audience == "client"
+        and not kind.startswith(("stage.", "partner_task."))
+    )
 
 
 def deadline_overdue(

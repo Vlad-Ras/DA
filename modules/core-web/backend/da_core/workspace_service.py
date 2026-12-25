@@ -6,17 +6,21 @@ from typing import Any
 from uuid import UUID
 
 from pydantic import BaseModel
-from sqlalchemy import and_, exists, func, or_, select, update
+from sqlalchemy import and_, exists, false, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
-from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
+from sqlalchemy.ext.asyncio import AsyncEngine
 from sqlalchemy.sql.elements import ColumnElement
 
 from da_core.errors import ApiFailure, etag_check, not_found
+from da_core.inquiry_models import inquiries
+from da_core.inquiry_service import inquiry_scope, select_inquiry
 from da_core.material_models import document_links, notification_outbox, order_comments
 from da_core.materials_domain import Audience
 from da_core.order_models import orders
 from da_core.order_service import find, scope
 from da_core.orders_domain import Actor, invalid
+from da_core.partner_access import task_clause
+from da_core.partner_models import partner_tasks
 from da_core.production_models import order_stages
 from da_core.workspace_domain import WorkspacePreferences, audience_allowed
 from da_core.workspace_models import notification_inbox, notification_targets, user_preferences
@@ -116,30 +120,48 @@ class PreferencesService:
 
 
 def inbox_scope(actor: Actor) -> ColumnElement[bool]:
-    """Filter before any count/page. No event body, historical title or filename is stored."""
-    internal = actor.internal
-    audience: Audience = "internal" if internal else "client"
+    """Apply current subject and source rights before pagination and counts."""
+    audience: Audience = (
+        "internal" if actor.internal else "partner" if actor.kind == "partner" else "client"
+    )
     kinds: list[ColumnElement[bool]] = []
-    comment_kinds = ("comment.create", "comment.edit", "comment.delete")
+    comment_access: ColumnElement[bool]
+    doc_access: ColumnElement[bool]
     if audience_allowed(actor, audience, "comment.create"):
+        if actor.internal:
+            comment_access = order_comments.c.audience.in_(("internal", "client", "partner"))
+        elif actor.kind == "partner":
+            comment_access = and_(
+                order_comments.c.audience == "partner",
+                order_comments.c.partner_id == actor.id,
+                order_comments.c.partner_task_id == notification_outbox.c.partner_task_id,
+            )
+        else:
+            comment_access = order_comments.c.audience == "client"
         kinds.append(
             and_(
-                notification_outbox.c.kind.in_(comment_kinds),
+                notification_outbox.c.kind.in_(
+                    ("comment.create", "comment.edit", "comment.delete")
+                ),
                 exists(
                     select(order_comments.c.id).where(
                         order_comments.c.id == notification_outbox.c.object_id,
                         order_comments.c.order_id == notification_outbox.c.order_id,
-                        order_comments.c.audience.in_(
-                            ("internal", "client", "partner") if internal else ("client",)
-                        ),
+                        comment_access,
                     )
                 ),
             )
         )
     if audience_allowed(actor, audience, "document.approval"):
-        physical_visibility = (
-            document_links.c.visible_internal if internal else document_links.c.visible_client
-        )
+        if actor.internal:
+            doc_access = document_links.c.visible_internal.is_(True)
+        elif actor.kind == "partner":
+            doc_access = and_(
+                document_links.c.partner_id == actor.id,
+                document_links.c.partner_task_id == notification_outbox.c.partner_task_id,
+            )
+        else:
+            doc_access = document_links.c.visible_client.is_(True)
         kinds.append(
             and_(
                 notification_outbox.c.kind.in_(
@@ -150,9 +172,9 @@ def inbox_scope(actor: Actor) -> ColumnElement[bool]:
                         document_links.c.id == notification_outbox.c.object_id,
                         document_links.c.order_id == notification_outbox.c.order_id,
                         document_links.c.state.in_(
-                            ("active", "retired") if internal else ("active",)
+                            ("active", "retired") if actor.internal else ("active",)
                         ),
-                        physical_visibility.is_(True),
+                        doc_access,
                     )
                 ),
             )
@@ -173,26 +195,74 @@ def inbox_scope(actor: Actor) -> ColumnElement[bool]:
                 ),
             )
         )
-    if not kinds:
-        from sqlalchemy import false
-
-        return false()
+    if audience_allowed(actor, audience, "partner_task.assign"):
+        kinds.append(
+            and_(
+                notification_outbox.c.kind.in_(
+                    (
+                        "partner_task.assign",
+                        "partner_task.accept",
+                        "partner_task.decline",
+                        "partner_task.submit",
+                        "partner_task.review.complete",
+                        "partner_task.review.rework",
+                        "partner_task.deadline.update",
+                    )
+                ),
+                exists(
+                    select(partner_tasks.c.id).where(
+                        partner_tasks.c.id == notification_outbox.c.object_id,
+                        partner_tasks.c.order_id == notification_outbox.c.order_id,
+                    )
+                ),
+            )
+        )
+    order_scope = and_(
+        notification_outbox.c.order_id.is_not(None),
+        orders.c.deleted_at.is_(None),
+        scope(actor),
+        or_(*kinds) if kinds else false(),
+    )
+    if actor.kind == "partner":
+        order_scope = and_(
+            order_scope,
+            notification_outbox.c.partner_task_id.is_not(None),
+            task_clause(
+                notification_outbox.c.order_id, actor.id, notification_outbox.c.partner_task_id
+            ),
+        )
+    inquiry_access: ColumnElement[bool] = false()
+    if audience_allowed(actor, audience, "inquiry.accept"):
+        inquiry_access = and_(
+            notification_outbox.c.inquiry_id.is_not(None),
+            notification_outbox.c.object_id == inquiries.c.id,
+            notification_outbox.c.kind.in_(
+                (
+                    "inquiry.create",
+                    "inquiry.accept",
+                    "inquiry.reject",
+                    "inquiry.clarify",
+                    "inquiry.reply",
+                    "inquiry.link",
+                )
+            ),
+            inquiry_scope(actor),
+        )
     return and_(
         notification_inbox.c.user_id == actor.id,
         notification_outbox.c.audience == audience,
-        orders.c.deleted_at.is_(None),
-        scope(actor),
-        or_(*kinds),
+        or_(order_scope, inquiry_access),
     )
 
 
-async def inbox_query(
-    conn: AsyncConnection, actor: Actor, *, unread: bool
-) -> tuple[Any, list[Any]]:
-    # Shared predicate for read/list/count; never use recipients from the request.
-    source = notification_inbox.join(
-        notification_outbox, notification_outbox.c.event_id == notification_inbox.c.event_id
-    ).join(orders, orders.c.id == notification_outbox.c.order_id)
+def inbox_query(actor: Actor, *, unread: bool) -> tuple[Any, list[Any]]:
+    source = (
+        notification_inbox.join(
+            notification_outbox, notification_outbox.c.event_id == notification_inbox.c.event_id
+        )
+        .outerjoin(orders, orders.c.id == notification_outbox.c.order_id)
+        .outerjoin(inquiries, inquiries.c.id == notification_outbox.c.inquiry_id)
+    )
     conditions = [inbox_scope(actor)]
     if unread:
         conditions.append(notification_inbox.c.read_at.is_(None))
@@ -257,7 +327,7 @@ class NotificationService:
         async with self.engine.connect() as conn:
             await conn.execution_options(isolation_level="REPEATABLE READ")
             async with conn.begin():
-                source, conditions = await inbox_query(conn, actor, unread=unread)
+                source, conditions = inbox_query(actor, unread=unread)
                 total = await conn.scalar(
                     select(func.count()).select_from(source).where(*conditions)
                 )
@@ -266,6 +336,8 @@ class NotificationService:
                         select(
                             notification_outbox.c.event_id,
                             notification_outbox.c.order_id,
+                            notification_outbox.c.inquiry_id,
+                            notification_outbox.c.partner_task_id,
                             notification_outbox.c.object_id,
                             notification_outbox.c.kind,
                             notification_outbox.c.occurred_at,
@@ -285,7 +357,11 @@ class NotificationService:
                     "data": [
                         {
                             "id": str(r["event_id"]),
-                            "orderId": str(r["order_id"]),
+                            "orderId": str(r["order_id"]) if r["order_id"] else None,
+                            "inquiryId": str(r["inquiry_id"]) if r["inquiry_id"] else None,
+                            "partnerTaskId": str(r["partner_task_id"])
+                            if r["partner_task_id"]
+                            else None,
                             "objectId": str(r["object_id"]),
                             "kind": r["kind"],
                             "createdAt": r["occurred_at"].isoformat(),
@@ -302,16 +378,22 @@ class NotificationService:
         actor.require("notifications.read")
         actor.require("notifications.write")
         async with self.engine.begin() as conn:
-            source, conditions = await inbox_query(conn, actor, unread=False)
-            order_id = await conn.scalar(
-                select(notification_outbox.c.order_id)
-                .select_from(source)
-                .where(*conditions, notification_outbox.c.event_id == event_id)
-            )
-            if order_id is None:
+            source, conditions = inbox_query(actor, unread=False)
+            subject = (
+                await conn.execute(
+                    select(notification_outbox.c.order_id, notification_outbox.c.inquiry_id)
+                    .select_from(source)
+                    .where(*conditions, notification_outbox.c.event_id == event_id)
+                )
+            ).one_or_none()
+            if subject is None:
                 raise not_found()
-            # Serialize against membership and object changes, then check current rights again.
-            await find(conn, actor, order_id, lock=True)
+            if subject.order_id:
+                await find(conn, actor, subject.order_id, lock=True)
+            elif subject.inquiry_id:
+                await select_inquiry(conn, actor, subject.inquiry_id, lock=True)
+            else:
+                raise not_found()
             visible = await conn.scalar(
                 select(notification_inbox.c.event_id)
                 .select_from(source)

@@ -316,6 +316,7 @@ async def remember_comment(
         kind=action,
         audience=result.audience,
         partner_id=result.partner_id,
+        partner_task_id=result.partner_task_id,
         occurred_at=result.updated_at,
         correlation_id=correlation_id,
     )
@@ -329,6 +330,7 @@ async def remember_comment(
             kind=action,
             audience="internal",
             partner_id=None,
+            partner_task_id=result.partner_task_id,
             occurred_at=result.updated_at,
             correlation_id=correlation_id,
         )

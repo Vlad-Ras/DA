@@ -16,6 +16,7 @@ from da_core.idempotency import Reservation, reserve
 from da_core.material_models import document_links
 from da_core.materials_domain import DocumentIntent, confirm_pin
 from da_core.models import idempotency, outbox
+from da_core.notification_events import enqueue
 from da_core.order_models import orders, participants
 from da_core.order_service import find
 from da_core.orders_domain import Actor, VerifiedParty, invalid
@@ -148,6 +149,32 @@ async def remember(
             correlation_id=correlation,
         )
     )
+    if actor.internal and action != "withdraw":
+        await enqueue(
+            conn,
+            order_id=current.order_id,
+            object_id=current.id,
+            actor_id=actor.id,
+            kind="partner_task." + action,
+            audience="partner",
+            partner_id=current.partner_id,
+            partner_task_id=current.id,
+            occurred_at=current.updated_at,
+            correlation_id=correlation,
+        )
+    elif actor.kind == "partner":
+        await enqueue(
+            conn,
+            order_id=current.order_id,
+            object_id=current.id,
+            actor_id=actor.id,
+            kind="partner_task." + action,
+            audience="internal",
+            partner_id=None,
+            partner_task_id=current.id,
+            occurred_at=current.updated_at,
+            correlation_id=correlation,
+        )
     await conn.execute(
         insert(idempotency).values(
             actor_id=actor.id,

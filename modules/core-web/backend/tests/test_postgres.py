@@ -1816,7 +1816,10 @@ def test_m5_discussion_visibility_history_and_draft_protection(local_db) -> None
                     await conn.scalar(
                         select(func.count())
                         .select_from(notification_outbox)
-                        .where(notification_outbox.c.order_id == order_id)
+                        .where(
+                            notification_outbox.c.order_id == order_id,
+                            notification_outbox.c.kind.like("comment.%"),
+                        )
                     )
                     == 9
                 )
@@ -2486,9 +2489,20 @@ def test_m6_inquiry_before_order_ownership_clarification_and_link(local_db) -> N
     from da_core.inquiry_service import InquiryService
     from da_core.order_service import OrderService
     from da_core.orders_domain import Actor, OrderDraft, VerifiedParty
+    from da_core.workspace_service import NotificationService
 
     customer = Actor(
-        uuid4(), "client", frozenset({"inquiries.read", "inquiries.write", "orders.read"})
+        uuid4(),
+        "client",
+        frozenset(
+            {
+                "inquiries.read",
+                "inquiries.write",
+                "orders.read",
+                "notifications.read",
+                "notifications.write",
+            }
+        ),
     )
     other = Actor(uuid4(), "client", customer.permissions)
     staff = Actor(
@@ -2498,6 +2512,8 @@ def test_m6_inquiry_before_order_ownership_clarification_and_link(local_db) -> N
             {
                 "inquiries.read",
                 "inquiries.triage",
+                "notifications.read",
+                "notifications.write",
                 "orders.read",
                 "orders.internal.read",
                 "orders.write",
@@ -2577,6 +2593,25 @@ def test_m6_inquiry_before_order_ownership_clarification_and_link(local_db) -> N
             _, view = await inquiries.get(customer, item.id)
             assert view["linkedOrderId"] == right.data["id"]
             assert "customerId" not in view
+            notices = NotificationService(engine, lambda: datetime.now(UTC))
+            for _ in range(10):
+                if not await notices.deliver():
+                    break
+            customer_events = await notices.list_notifications(customer, 1, 100)
+            assert customer_events["totalItems"] == 3
+            assert all(
+                e["inquiryId"] == str(item.id) and e["orderId"] is None
+                for e in customer_events["data"]
+            )
+            assert (await notices.list_notifications(staff, 1, 100))["totalItems"] == 1
+            event = UUID(customer_events["data"][0]["id"])
+            await notices.mark_read(customer, event, read=True)
+            assert (await notices.list_notifications(customer, 1, 100, unread=True))[
+                "totalItems"
+            ] == 2
+            revoked = Actor(customer.id, "client", customer.permissions - {"inquiries.read"})
+            assert (await notices.list_notifications(revoked, 1, 100))["totalItems"] == 0
+
             async with engine.connect() as conn:
                 count = await conn.scalar(
                     select(func.count())

@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection
 from da_core.material_models import notification_outbox
 from da_core.materials_domain import Audience
 from da_core.order_models import orders, participants
+from da_core.partner_access import task_clause
 from da_core.production_models import order_stages
 from da_core.workspace_domain import deadline_overdue
 from da_core.workspace_models import notification_targets
@@ -52,10 +53,17 @@ async def enqueue(
     correlation_id: UUID,
     targets: Iterable[UUID] | None = None,
     event_id: UUID | None = None,
+    partner_task_id: UUID | None = None,
 ) -> UUID:
     if audience == "partner":
-        # Explicit partner task policy is not implemented yet; fail closed.
         selected: set[UUID] = set()
+        if (
+            partner_id is not None
+            and partner_task_id is not None
+            and await conn.scalar(select(task_clause(order_id, partner_id, partner_task_id)))
+            and (targets is None or partner_id in set(targets))
+        ):
+            selected.add(partner_id)
     else:
         permitted = await recipients(conn, order_id, audience)
         selected = permitted if targets is None else permitted.intersection(targets)
@@ -71,6 +79,7 @@ async def enqueue(
             kind=kind,
             audience=audience,
             partner_id=partner_id,
+            partner_task_id=partner_task_id,
             occurred_at=occurred_at,
             correlation_id=correlation_id,
             target_snapshot=False,

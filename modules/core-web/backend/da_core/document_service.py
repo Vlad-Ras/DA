@@ -258,6 +258,7 @@ async def record(
                 kind=action,
                 audience=audience,
                 partner_id=current.intent.visibility.partner_id if audience == "partner" else None,
+                partner_task_id=current.intent.visibility.partner_task_id,
                 occurred_at=now,
                 correlation_id=correlation,
             )
