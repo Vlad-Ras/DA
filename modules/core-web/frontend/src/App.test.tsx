@@ -52,3 +52,67 @@ describe("Ролевые рабочие пространства", () => {
     expect(html).not.toContain("Создать заказ");
   });
 });
+
+describe("Рабочие пространства M6", () => {
+  it("не даёт партнёру навигацию в заказы даже с широкими правами", () => {
+    const identity: Identity = {
+      user: {
+        id: "partner",
+        login: "partner",
+        displayName: "Партнёр",
+        kind: "partner",
+        enabled: true,
+        roleIds: [],
+      },
+      permissions: [
+        "orders.read",
+        "files.read",
+        "orders.partner_tasks.read",
+        "inquiries.read",
+        "notifications.read",
+      ],
+    };
+    const html = renderToStaticMarkup(
+      <Workspace
+        api={new ApiClient()}
+        identity={identity}
+        onLogout={() => {}}
+        refresh={() => {}}
+      />,
+    );
+    expect(html).toContain('href="#tasks"');
+    expect(html).toContain('href="#notifications"');
+    expect(html).not.toContain('href="#orders"');
+    expect(html).not.toContain('href="#files"');
+    expect(html).not.toContain('href="#inquiries"');
+  });
+  it("показывает клиенту его обращения, но не партнёрские задачи", () => {
+    const identity: Identity = {
+      user: {
+        id: "client",
+        login: "client",
+        displayName: "Клиент",
+        kind: "client",
+        enabled: true,
+        roleIds: [],
+      },
+      permissions: [
+        "orders.read",
+        "orders.partner_tasks.read",
+        "inquiries.read",
+        "notifications.read",
+      ],
+    };
+    const html = renderToStaticMarkup(
+      <Workspace
+        api={new ApiClient()}
+        identity={identity}
+        onLogout={() => {}}
+        refresh={() => {}}
+      />,
+    );
+    expect(html).toContain('href="#inquiries"');
+    expect(html).toContain('href="#notifications"');
+    expect(html).not.toContain('href="#tasks"');
+  });
+});

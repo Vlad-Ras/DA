@@ -38,14 +38,26 @@ function TextAreaField(
   return <UITextAreaField {...props} id={useId()} />;
 }
 
+export type MaterialOrder = Pick<
+  Order,
+  "id" | "archived" | "blocked" | "workflowId" | "partnerIds"
+>;
+export type TaskScope = { id: string; partnerId: string };
+type PartnerOption = {
+  id: string;
+  partnerId?: string;
+  title: string;
+  state: string;
+};
 type Props = {
   api: ApiClient;
   identity: Identity;
-  order: Order;
+  order: MaterialOrder;
   onChanged: () => void;
+  taskScope?: TaskScope;
 };
 type Category = "initial" | "working" | "partner" | "final" | "other";
-type Doc = {
+export type Doc = {
   id: string;
   fileId: string;
   versionId: string;
@@ -56,6 +68,8 @@ type Doc = {
   approvalMode: ApprovalMode;
   audiences?: Visibility[];
   partnerId?: string | null;
+  partnerTaskId?: string | null;
+  ownResult?: boolean;
   state: "pending" | "active" | "retired" | "cancelled";
   name: string | null;
   size: number | null;
@@ -68,7 +82,7 @@ type Version = {
   number: number | bigint;
   size: number;
 };
-type StorageFile = { id: string; currentVersion: Version };
+export type StorageFile = { id: string; currentVersion: Version };
 type Decision = {
   id: string;
   role: "employee" | "client";
@@ -115,7 +129,7 @@ const docState: Record<Doc["state"], string> = {
 const tag = (item: { id: string; revision: number | bigint }) =>
   `"${item.id}:${item.revision}"`;
 const base = (id: string) => `/api/v1/orders/${id}`;
-function Pager({
+export function Pager({
   page,
   total,
   setPage,
@@ -141,14 +155,14 @@ function Pager({
     </div>
   );
 }
-function StageChoice({
+export function StageChoice({
   api,
   order,
   value,
   onChange,
 }: {
   api: ApiClient;
-  order: Order;
+  order: MaterialOrder;
   value: string;
   onChange: (v: string, mode: ApprovalMode | null) => void;
 }) {
@@ -179,7 +193,7 @@ function StageChoice({
     </>
   );
 }
-function VersionChoice({
+export function VersionChoice({
   api,
   fileId,
   value,
@@ -229,13 +243,15 @@ function DocumentForm({
   onSaved,
   existing,
   onCancel,
+  taskScope,
 }: {
   api: ApiClient;
   identity: Identity;
-  order: Order;
+  order: MaterialOrder;
   onSaved: () => void;
   existing?: Doc;
   onCancel: () => void;
+  taskScope?: TaskScope;
 }) {
   const [page, setPage] = useState(1);
   const files = useRemote<PageData<StorageFile>>(
@@ -255,7 +271,20 @@ function DocumentForm({
   const [client, setClient] = useState(
     existing?.audiences?.includes("client") ?? false,
   );
-  const [partner, setPartner] = useState(existing?.partnerId ?? "");
+  const [taskId, setTaskId] = useState(
+    taskScope?.id ?? existing?.partnerTaskId ?? "",
+  );
+  const taskOptions = useRemote<PageData<PartnerOption>>(
+    api,
+    !taskScope && can(identity, "orders.partner_tasks.read", true)
+      ? base(order.id) + "/partner-tasks?page=1&pageSize=100"
+      : null,
+  );
+  const partner =
+    taskScope?.partnerId ??
+    taskOptions.result?.data.data.find((t) => t.id === taskId)?.partnerId ??
+    existing?.partnerId ??
+    "";
   const [mode, setMode] = useState<ApprovalMode>(
     existing?.approvalMode ?? "none",
   );
@@ -271,9 +300,10 @@ function DocumentForm({
         audiences: [
           "internal",
           ...(client ? ["client"] : []),
-          ...(partner ? ["partner"] : []),
+          ...(taskId ? ["partner"] : []),
         ],
-        partnerId: partner || null,
+        partnerId: taskId ? partner || null : null,
+        partnerTaskId: taskId || null,
       };
       const response = existing
         ? await api.mutate<Doc>(
@@ -338,15 +368,17 @@ function DocumentForm({
             value={versionId}
             onChange={setVersionId}
           />
-          <StageChoice
-            api={api}
-            order={order}
-            value={stageId}
-            onChange={(id, approval) => {
-              setStageId(id);
-              setMode(approval ?? "none");
-            }}
-          />
+          {!taskScope && (
+            <StageChoice
+              api={api}
+              order={order}
+              value={stageId}
+              onChange={(id, approval) => {
+                setStageId(id);
+                setMode(approval ?? "none");
+              }}
+            />
+          )}
         </>
       )}
       <SelectField
@@ -385,18 +417,29 @@ function DocumentForm({
           />{" "}
           Клиент
         </label>
-        <SelectField
-          label="Отдельный партнёр"
-          value={partner}
-          onChange={(e) => setPartner(e.target.value)}
-        >
-          <option value="">Не показывать партнёрам</option>
-          {order.partnerIds?.map((p, i) => (
-            <option value={p} key={p}>
-              Партнёр {i + 1} ({p})
-            </option>
-          ))}
-        </SelectField>
+        {taskScope ? (
+          <p className="muted">
+            Материал виден назначенному партнёру этой задачи.
+          </p>
+        ) : (
+          <>
+            <SelectField
+              label="Назначенная партнёрская работа"
+              value={taskId}
+              onChange={(e) => setTaskId(e.target.value)}
+            >
+              <option value="">Не показывать партнёрам</option>
+              {taskOptions.result?.data.data
+                .filter((t) => t.state !== "withdrawn")
+                .map((t) => (
+                  <option key={t.id} value={t.id}>
+                    {t.title}
+                  </option>
+                ))}
+            </SelectField>
+            <ErrorNotice error={taskOptions.error} retry={taskOptions.reload} />
+          </>
+        )}
       </fieldset>
       {!existing && (
         <SelectField
@@ -444,7 +487,7 @@ function ApprovalPanel({
 }: {
   api: ApiClient;
   identity: Identity;
-  order: Order;
+  order: MaterialOrder;
   doc: Doc;
   onSaved: () => void;
 }) {
@@ -527,12 +570,14 @@ function DocumentCard({
   order,
   doc,
   onSaved,
+  taskScope,
 }: {
   api: ApiClient;
   identity: Identity;
-  order: Order;
+  order: MaterialOrder;
   doc: Doc;
   onSaved: () => void;
+  taskScope?: TaskScope;
 }) {
   const [mode, setMode] = useState<
     "approval" | "replace" | "edit" | "retire" | null
@@ -555,7 +600,14 @@ function DocumentCard({
           { versionId: version },
           tag(doc),
         );
-      else await api.mutate<Doc>("POST", path + "/reconcile");
+      else
+        await api.mutate<Doc>(
+          "POST",
+          identity.user.kind === "partner" && taskScope
+            ? base(order.id) +
+                `/partner-tasks/${taskScope.id}/results/${doc.id}/reconcile`
+            : path + "/reconcile",
+        );
       setMode(null);
       onSaved();
     });
@@ -597,11 +649,16 @@ function DocumentCard({
             Согласование
           </Button>
         )}
-        {manager && doc.state === "pending" && (
-          <Button disabled={action.busy} onClick={() => run("reconcile")}>
-            Сверить закрепление
-          </Button>
-        )}
+        {(manager ||
+          (identity.user.kind === "partner" &&
+            taskScope &&
+            doc.ownResult &&
+            can(identity, "orders.partner_tasks.execute"))) &&
+          doc.state === "pending" && (
+            <Button disabled={action.busy} onClick={() => run("reconcile")}>
+              Сверить закрепление
+            </Button>
+          )}
         {manager && doc.state === "active" && (
           <>
             <Button onClick={() => setMode("edit")}>Настроить</Button>
@@ -625,6 +682,7 @@ function DocumentCard({
           identity={identity}
           order={order}
           existing={doc}
+          taskScope={taskScope}
           onSaved={onSaved}
           onCancel={() => setMode(null)}
         />
@@ -668,12 +726,19 @@ function DocumentCard({
     </article>
   );
 }
-export function MaterialsPanel({ api, identity, order, onChanged }: Props) {
+export function MaterialsPanel({
+  api,
+  identity,
+  order,
+  onChanged,
+  taskScope,
+}: Props) {
   const [page, setPage] = useState(1);
   const [adding, setAdding] = useState(false);
   const remote = useRemote<PageData<Doc>>(
     api,
-    base(order.id) + `/documents?page=${page}&pageSize=20`,
+    base(order.id) +
+      `/documents?page=${page}&pageSize=20${taskScope ? "&partnerTaskId=" + taskScope.id : ""}`,
   );
   const saved = () => {
     remote.reload();
@@ -699,6 +764,7 @@ export function MaterialsPanel({ api, identity, order, onChanged }: Props) {
           api={api}
           identity={identity}
           order={order}
+          taskScope={taskScope}
           onSaved={saved}
           onCancel={() => setAdding(false)}
         />
@@ -719,6 +785,7 @@ export function MaterialsPanel({ api, identity, order, onChanged }: Props) {
               identity={identity}
               order={order}
               doc={doc}
+              taskScope={taskScope}
               onSaved={saved}
             />
           ))}
@@ -742,7 +809,7 @@ function CommentCard({
 }: {
   api: ApiClient;
   identity: Identity;
-  order: Order;
+  order: MaterialOrder;
   comment: Comment;
   onSaved: () => void;
   files: Doc[];
@@ -868,29 +935,49 @@ function CommentCard({
     </article>
   );
 }
-export function DiscussionPanel({ api, identity, order, onChanged }: Props) {
+export function DiscussionPanel({
+  api,
+  identity,
+  order,
+  onChanged,
+  taskScope,
+}: Props) {
   const [page, setPage] = useState(1);
   const remote = useRemote<PageData<Comment>>(
     api,
-    base(order.id) + `/comments?page=${page}&pageSize=20`,
+    base(order.id) +
+      `/comments?page=${page}&pageSize=20${taskScope ? "&partnerTaskId=" + taskScope.id : ""}`,
   );
   const materials = useRemote<PageData<Doc>>(
     api,
     can(identity, "orders.documents.read")
-      ? base(order.id) + "/documents?page=1&pageSize=100"
+      ? base(order.id) +
+          `/documents?page=1&pageSize=100${taskScope ? "&partnerTaskId=" + taskScope.id : ""}`
       : null,
   );
   const files =
     materials.result?.data.data.filter((d) => d.state === "active") ?? [];
   const internal = isInternal(identity);
   const [audience, setAudience] = useState<Visibility>(
-    internal
-      ? "internal"
-      : identity.user.kind === "partner"
-        ? "partner"
-        : "client",
+    taskScope
+      ? "partner"
+      : internal
+        ? "internal"
+        : identity.user.kind === "partner"
+          ? "partner"
+          : "client",
   );
-  const [partner, setPartner] = useState("");
+  const [taskId, setTaskId] = useState(taskScope?.id ?? "");
+  const taskOptions = useRemote<PageData<PartnerOption>>(
+    api,
+    !taskScope && internal && can(identity, "orders.partner_tasks.read", true)
+      ? base(order.id) + "/partner-tasks?page=1&pageSize=100"
+      : null,
+  );
+  const partner =
+    taskScope?.partnerId ??
+    taskOptions.result?.data.data.find((t) => t.id === taskId)?.partnerId ??
+    "";
   const [stage, setStage] = useState("");
   const [text, setText] = useState("");
   const [attachments, setAttachments] = useState<string[]>([]);
@@ -899,7 +986,7 @@ export function DiscussionPanel({ api, identity, order, onChanged }: Props) {
     (d) =>
       !internal ||
       (d.audiences?.includes(audience) &&
-        (audience !== "partner" || d.partnerId === partner)),
+        (audience !== "partner" || d.partnerTaskId === taskId)),
   );
   const saved = () => {
     remote.reload();
@@ -919,6 +1006,7 @@ export function DiscussionPanel({ api, identity, order, onChanged }: Props) {
               : identity.user.id
             : null,
         stageId: stage || null,
+        partnerTaskId: audience === "partner" ? taskId || null : null,
         attachmentLinkIds: attachments,
       });
       setText("");
@@ -931,7 +1019,7 @@ export function DiscussionPanel({ api, identity, order, onChanged }: Props) {
       <h2>Обсуждения</h2>
       {can(identity, "comments.write") && !order.archived && !order.blocked && (
         <form className="stack" onSubmit={send}>
-          {internal && (
+          {internal && !taskScope && (
             <>
               <SelectField
                 label="Область обсуждения"
@@ -949,19 +1037,21 @@ export function DiscussionPanel({ api, identity, order, onChanged }: Props) {
               </SelectField>
               {audience === "partner" && (
                 <SelectField
-                  label="Партнёр"
-                  value={partner}
+                  label="Назначенная партнёрская работа"
+                  value={taskId}
                   onChange={(e) => {
-                    setPartner(e.target.value);
+                    setTaskId(e.target.value);
                     setAttachments([]);
                   }}
                 >
-                  <option value="">Выберите партнёра</option>
-                  {order.partnerIds?.map((p, i) => (
-                    <option value={p} key={p}>
-                      Партнёр {i + 1} ({p})
-                    </option>
-                  ))}
+                  <option value="">Выберите работу</option>
+                  {taskOptions.result?.data.data
+                    .filter((t) => t.state !== "withdrawn")
+                    .map((t) => (
+                      <option value={t.id} key={t.id}>
+                        {t.title}
+                      </option>
+                    ))}
                 </SelectField>
               )}
               <StageChoice

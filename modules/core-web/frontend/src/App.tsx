@@ -39,6 +39,10 @@ import {
   useAction,
 } from "./api";
 import { ErrorNotice } from "./feedback";
+import { PreferencesProvider, usePreferences } from "./preferences";
+import { TasksPage, TaskDetail } from "./partner-pages";
+import { InquiriesPage, InquiryDetail } from "./inquiry-pages";
+import { NotificationsPage } from "./notification-pages";
 import { NewOrder, OrderDetail, OrderList } from "./order-pages";
 import {
   NewWorkflow,
@@ -245,7 +249,7 @@ function SettingsPage({
 }
 const uuidPattern =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-export function Workspace({
+function WorkspaceBody({
   api,
   identity,
   onLogout,
@@ -260,7 +264,16 @@ export function Workspace({
     typeof window === "undefined" ? "" : window.location.hash.slice(1);
   const [route, setRoute] = useState(initial);
   const [menu, setMenu] = useState(false);
-  const [collapsed, setCollapsed] = useState(false);
+  const [temporaryCollapsed, setTemporaryCollapsed] = useState(false);
+  const preference = usePreferences();
+  const collapsed = preference.editable
+    ? preference.value.sidebarCollapsed
+    : temporaryCollapsed;
+  const setCollapsed = (value: boolean) => {
+    if (preference.editable)
+      preference.save({ ...preference.value, sidebarCollapsed: value });
+    else setTemporaryCollapsed(value);
+  };
   const logout = useAction();
   const navigate = (page: string) => {
     window.location.hash = page;
@@ -277,11 +290,22 @@ export function Workspace({
   }, []);
   const internal = isInternal(identity);
   const nav = [
-    ...(can(identity, "orders.read") || can(identity, "orders.write", true)
+    ...(identity.user.kind !== "partner" &&
+    (can(identity, "orders.read") || can(identity, "orders.write", true))
       ? [{ id: "orders", label: "Заказы", icon: ClipboardList }]
       : []),
-    ...(can(identity, "files.read")
+    ...(identity.user.kind !== "partner" && can(identity, "files.read")
       ? [{ id: "files", label: "Файлы", icon: FileText }]
+      : []),
+    ...(can(identity, "orders.partner_tasks.read") &&
+    identity.user.kind !== "client"
+      ? [{ id: "tasks", label: "Задания", icon: Layers }]
+      : []),
+    ...(can(identity, "inquiries.read") && identity.user.kind !== "partner"
+      ? [{ id: "inquiries", label: "Обращения", icon: Inbox }]
+      : []),
+    ...(can(identity, "notifications.read")
+      ? [{ id: "notifications", label: "Уведомления", icon: Inbox }]
       : []),
     ...(can(identity, "intake.read", true)
       ? [{ id: "intake", label: "Входящие", icon: Inbox }]
@@ -332,6 +356,41 @@ export function Workspace({
       ) : (
         <OrderList api={api} identity={identity} navigate={navigate} />
       );
+  else if (section === "tasks")
+    content =
+      id && parts[2] && uuidPattern.test(id) && uuidPattern.test(parts[2]) ? (
+        <TaskDetail
+          key={parts[2]}
+          api={api}
+          identity={identity}
+          orderId={id}
+          taskId={parts[2]}
+          navigate={navigate}
+        />
+      ) : id ? (
+        <EmptyState title="Задание не найдено" />
+      ) : (
+        <TasksPage api={api} identity={identity} navigate={navigate} />
+      );
+  else if (section === "inquiries")
+    content =
+      id && uuidPattern.test(id) ? (
+        <InquiryDetail
+          key={id}
+          api={api}
+          identity={identity}
+          id={id}
+          navigate={navigate}
+        />
+      ) : id ? (
+        <EmptyState title="Обращение не найдено" />
+      ) : (
+        <InquiriesPage api={api} identity={identity} navigate={navigate} />
+      );
+  else if (section === "notifications")
+    content = (
+      <NotificationsPage api={api} identity={identity} navigate={navigate} />
+    );
   else if (section === "workflows")
     content =
       id === "new" ? (
@@ -416,7 +475,8 @@ export function Workspace({
             className="collapse-toggle"
             aria-label="Свернуть меню"
             aria-pressed={collapsed}
-            onClick={() => setCollapsed((v) => !v)}
+            disabled={preference.busy}
+            onClick={() => setCollapsed(!collapsed)}
           >
             <Menu aria-hidden="true" />
           </button>
@@ -478,6 +538,13 @@ export function Workspace({
         </main>
       </div>
     </div>
+  );
+}
+export function Workspace(props: Parameters<typeof WorkspaceBody>[0]) {
+  return (
+    <PreferencesProvider api={props.api} identity={props.identity}>
+      <WorkspaceBody {...props} />
+    </PreferencesProvider>
   );
 }
 export function App() {
