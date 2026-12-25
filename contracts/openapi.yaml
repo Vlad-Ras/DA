@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: DA API
-  version: 0.4.0
+  version: 0.5.0
   description: 'Единый проект REST-контракта для согласования командой DA по ТЗ 1.0; язык и стек реализации
     модулей свободны. A — заказы и web, B — файлы, D — идентификация и администрирование, C — desktop-клиент
     потребляет те же API. Все идентификаторы UUID, даты ISO 8601 UTC (Z), размеры в байтах int64. Все
@@ -32,7 +32,8 @@ paths:
       - A
       description: Доступные заказы отбираются до подсчётов, пагинации и сортировки. Внешним и внутренним
         без orders.internal.read запрещены фильтры по скрытым внутренним полям и сортировка createdAt/updatedAt
-        (403). Стабильная сортировка с UUID как вторичным ключом.
+        (403). Стабильная сортировка с UUID как вторичным ключом. Партнёры используют собственное рабочее
+        пространство заданий, а не список заказов (403).
       responses:
         '200':
           description: Успешно
@@ -230,7 +231,8 @@ paths:
       operationId: getOrder
       tags:
       - A
-      description: Пользователь получает ровно один из Order и ExternalOrder согласно kind и правам.
+      description: Пользователь получает ровно один из Order и ExternalOrder согласно kind и правам. Партнёру
+        общая карточка заказа недоступна (404); работает через точное назначение.
       responses:
         '200':
           description: Успешно
@@ -794,7 +796,8 @@ paths:
       tags:
       - A
       description: Внутренние, клиентские и отдельные партнёрские области, текущие полномочия до подсчётов.
-        Партнёру требуется назначенная работа.
+        Партнёру требуется назначенная работа. Партнёру требуется partnerTaskId и точное текущее назначение;
+        общая карточка заказа недоступна.
       responses:
         '200':
           description: Успешно
@@ -852,6 +855,12 @@ paths:
         schema:
           type: string
           format: uuid
+      - name: partnerTaskId
+        in: query
+        required: false
+        schema:
+          type: string
+          format: uuid
       x-required-permission: comments.read
     post:
       operationId: createComment
@@ -859,7 +868,8 @@ paths:
       - A
       description: Старый visibility сохраняется. internal — сотрудник с явным правом; external без audience
         допустим только для клиента или назначенного партнёра собственной области. Сотрудник external
-        указывает audience. partnerId обязателен только для partner; scope неизменяем.
+        указывает audience. partnerId обязателен только для partner; scope неизменяем. Новая partner область
+        требует partnerTaskId.
       responses:
         '201':
           description: Успешно
@@ -3774,11 +3784,18 @@ paths:
       tags:
       - A
       description: Текущая видимость проверяется до подсчётов. Внешним только активные разрешённые ссылки.
+        Партнёру требуется partnerTaskId и точное текущее назначение; общая карточка заказа недоступна.
       parameters:
       - $ref: '#/components/parameters/ResourceId'
       - $ref: '#/components/parameters/Page'
       - $ref: '#/components/parameters/PageSize'
       - name: stageId
+        in: query
+        required: false
+        schema:
+          type: string
+          format: uuid
+      - name: partnerTaskId
         in: query
         required: false
         schema:
@@ -3813,7 +3830,8 @@ paths:
       tags:
       - A
       description: A фиксирует pending и обращается к B с уникальным linkId. 202 не означает готовность.
-        Повтор ключа возвращает текущее состояние; без B новое закрепление не подтверждается.
+        Повтор ключа возвращает текущее состояние; без B новое закрепление не подтверждается. Новая partner
+        область требует partnerTaskId; партнёр закрепляет результат через специальную операцию.
       parameters:
       - $ref: '#/components/parameters/ResourceId'
       - $ref: '#/components/parameters/IdempotencyKey'
@@ -4569,6 +4587,853 @@ paths:
               $ref: '#/components/schemas/VersionBusinessAccessInput'
       security:
       - bCoreServiceAuth: []
+  /api/v1/partner-tasks:
+    get:
+      operationId: listPartnerTasks
+      tags:
+      - A
+      description: Только свои непрекращённые назначения; сотрудникам только доступные заказы. Фильтр
+        до количества.
+      parameters:
+      - &id001
+        $ref: '#/components/parameters/Page'
+      - &id002
+        $ref: '#/components/parameters/PageSize'
+      - name: state
+        in: query
+        required: false
+        schema: &id003
+          type: string
+          enum:
+          - assigned
+          - accepted
+          - declined
+          - submitted
+          - rework
+          - completed
+          - withdrawn
+      responses:
+        '200':
+          description: Успешно
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PartnerTaskPage'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+        default:
+          $ref: '#/components/responses/ApiError'
+      x-required-permission: orders.partner_tasks.read
+  /api/v1/orders/{id}/partner-tasks:
+    get:
+      operationId: listOrderPartnerTasks
+      tags:
+      - A
+      description: Список назначений конкретного заказа по текущим правам.
+      parameters:
+      - &id004
+        $ref: '#/components/parameters/ResourceId'
+      - *id001
+      - *id002
+      - name: state
+        in: query
+        required: false
+        schema: *id003
+      responses:
+        '200':
+          description: Успешно
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PartnerTaskPage'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+        default:
+          $ref: '#/components/responses/ApiError'
+      x-required-permission: orders.partner_tasks.read
+    post:
+      operationId: assignPartnerTask
+      tags:
+      - A
+      description: Сотрудник назначает D-подтверждённого партнёра-участника заказа. Отдельные внешний
+        заголовок и указания; не раскрывать внутренний заказ.
+      parameters:
+      - *id004
+      - &id006
+        $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '201':
+          description: Создано
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PartnerTask'
+          headers:
+            ETag:
+              schema:
+                type: string
+              description: Сильный ETag ресурса
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+        default:
+          $ref: '#/components/responses/ApiError'
+      x-required-permission: orders.partner_tasks.manage
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PartnerTaskInput'
+  /api/v1/orders/{id}/partner-tasks/{taskId}:
+    get:
+      operationId: getPartnerTask
+      tags:
+      - A
+      description: Точное текущее назначение; чужое/отозванное 404.
+      parameters:
+      - *id004
+      - &id005
+        name: taskId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: Успешно
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PartnerTask'
+          headers:
+            ETag:
+              schema:
+                type: string
+              description: Сильный ETag ресурса
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+        default:
+          $ref: '#/components/responses/ApiError'
+      x-required-permission: orders.partner_tasks.read
+    patch:
+      operationId: patchPartnerTask
+      tags:
+      - A
+      description: Срок можно менять до закрытия. Описание и требование файла — до принятия или на доработке,
+        история сохраняется.
+      parameters:
+      - *id004
+      - *id005
+      - *id006
+      - &id007
+        $ref: '#/components/parameters/IfMatch'
+      responses:
+        '200':
+          description: Успешно
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PartnerTask'
+          headers:
+            ETag:
+              schema:
+                type: string
+              description: Сильный ETag ресурса
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+        default:
+          $ref: '#/components/responses/ApiError'
+      x-required-permission: orders.partner_tasks.manage
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PartnerTaskPatch'
+  /api/v1/orders/{id}/partner-tasks/{taskId}/actions:
+    post:
+      operationId: transitionPartnerTask
+      tags:
+      - A
+      description: Партнёр accept/decline/submit по своему назначению с orders.partner_tasks.execute,
+        сотрудник review.complete/review.rework/withdraw с orders.partner_tasks.manage. Требуется материал
+        — только реально закреплённые собственные версии B; иначе непустой текст или подтверждённый файл.
+        История каждой сдачи, без наследования результата.
+      parameters:
+      - *id004
+      - *id005
+      - *id006
+      - *id007
+      responses:
+        '200':
+          description: Успешно
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PartnerTask'
+          headers:
+            ETag:
+              schema:
+                type: string
+              description: Сильный ETag ресурса
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+        default:
+          $ref: '#/components/responses/ApiError'
+      x-required-permission: orders.partner_tasks.read
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PartnerTaskAction'
+  /api/v1/orders/{id}/partner-tasks/{taskId}/history:
+    get:
+      operationId: listPartnerTaskHistory
+      tags:
+      - A
+      description: История только текущего разрешённого назначения, результаты по конкретной сдаче.
+      parameters:
+      - *id004
+      - *id005
+      - *id001
+      - *id002
+      responses:
+        '200':
+          description: Успешно
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PartnerTaskHistoryPage'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+        default:
+          $ref: '#/components/responses/ApiError'
+      x-required-permission: orders.partner_tasks.read
+  /api/v1/orders/{id}/partner-tasks/{taskId}/results:
+    post:
+      operationId: pinPartnerResult
+      tags:
+      - A
+      description: Только назначенный принявший партнёр. Не даёт orders.documents.manage. A закрепляет
+        точную версию B как внутренний/свой partner материал. 202 — ещё не результат.
+      parameters:
+      - *id004
+      - *id005
+      - *id006
+      responses:
+        '201':
+          description: Создано
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DocumentLink'
+          headers:
+            ETag:
+              schema:
+                type: string
+              description: Сильный ETag ресурса
+        '202':
+          description: Подтверждение хранилища ожидается; файл пока не готов
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DocumentLink'
+          headers:
+            ETag:
+              schema:
+                type: string
+              description: Сильный ETag ресурса
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+        default:
+          $ref: '#/components/responses/ApiError'
+      x-required-permission: orders.partner_tasks.execute
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PartnerResultInput'
+  /api/v1/orders/{id}/partner-tasks/{taskId}/results/{linkId}/reconcile:
+    post:
+      operationId: reconcilePartnerResult
+      tags:
+      - A
+      description: Сверка собственного результата той же задачи. Чужое или отозванное недоступно.
+      parameters:
+      - *id004
+      - *id005
+      - name: linkId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: Успешно
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DocumentLink'
+          headers:
+            ETag:
+              schema:
+                type: string
+              description: Сильный ETag ресурса
+        '202':
+          description: Подтверждение хранилища ожидается; файл пока не готов
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DocumentLink'
+          headers:
+            ETag:
+              schema:
+                type: string
+              description: Сильный ETag ресурса
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+        default:
+          $ref: '#/components/responses/ApiError'
+      x-required-permission: orders.partner_tasks.execute
+  /api/v1/inquiries:
+    get:
+      operationId: listInquiries
+      tags:
+      - A
+      description: Клиент видит свои. Сотрудник с triage — свободные и свои; manage_all — явный доступ
+        ко всей очереди. Без общего административного обхода.
+      parameters:
+      - *id001
+      - *id002
+      - name: state
+        in: query
+        required: false
+        schema: &id014
+          type: string
+          enum:
+          - new
+          - accepted
+          - awaiting_customer
+          - rejected
+          - linked
+      responses:
+        '200':
+          description: Успешно
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InquiryPage'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+        default:
+          $ref: '#/components/responses/ApiError'
+      x-required-permission: inquiries.read
+    post:
+      operationId: createInquiry
+      tags:
+      - A
+      description: Клиент создаёт собственное обращение до заказа, customerId определяется сессией.
+      parameters:
+      - *id006
+      responses:
+        '201':
+          description: Создано
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Inquiry'
+          headers:
+            ETag:
+              schema:
+                type: string
+              description: Сильный ETag ресурса
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+        default:
+          $ref: '#/components/responses/ApiError'
+      x-required-permission: inquiries.write
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/InquiryInput'
+  /api/v1/inquiries/{id}:
+    get:
+      operationId: getInquiry
+      tags:
+      - A
+      description: Только текущая разрешённая область; linkedOrderId скрыт при отзыве доступа к заказу.
+      parameters:
+      - *id004
+      responses:
+        '200':
+          description: Успешно
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Inquiry'
+          headers:
+            ETag:
+              schema:
+                type: string
+              description: Сильный ETag ресурса
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+        default:
+          $ref: '#/components/responses/ApiError'
+      x-required-permission: inquiries.read
+  /api/v1/inquiries/{id}/actions:
+    post:
+      operationId: transitionInquiry
+      tags:
+      - A
+      description: Сотрудник triage/manage_all принимает, отклоняет, запрашивает уточнение или связывает
+        явный доступный заказ того же D-подтверждённого клиента. Клиент replies только собственному ожидающему
+        обращению с inquiries.write. Не создаёт заказ автоматически.
+      parameters:
+      - *id004
+      - *id006
+      - *id007
+      responses:
+        '200':
+          description: Успешно
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Inquiry'
+          headers:
+            ETag:
+              schema:
+                type: string
+              description: Сильный ETag ресурса
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+        default:
+          $ref: '#/components/responses/ApiError'
+      x-required-permission: inquiries.read
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/InquiryAction'
+  /api/v1/inquiries/{id}/history:
+    get:
+      operationId: listInquiryHistory
+      tags:
+      - A
+      description: История только своего обращения или разрешённой очереди.
+      parameters:
+      - *id004
+      - *id001
+      - *id002
+      responses:
+        '200':
+          description: Успешно
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InquiryHistoryPage'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+        default:
+          $ref: '#/components/responses/ApiError'
+      x-required-permission: inquiries.read
+  /api/v1/me/preferences:
+    get:
+      operationId: getWorkspacePreferences
+      tags:
+      - A
+      description: Только настройки подтверждённого пользователя; ETag revision 0 при отсутствии записи.
+      parameters: []
+      responses:
+        '200':
+          description: Успешно
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WorkspacePreferencesView'
+          headers:
+            ETag:
+              schema:
+                type: string
+              description: Сильный ETag ресурса
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+        default:
+          $ref: '#/components/responses/ApiError'
+      x-required-permission: workspace.preferences.read
+    put:
+      operationId: putWorkspacePreferences
+      tags:
+      - A
+      description: Только собственные настройки, оптимистическая блокировка If-Match, без пользовательского
+        ID.
+      parameters:
+      - *id007
+      responses:
+        '200':
+          description: Успешно
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WorkspacePreferencesView'
+          headers:
+            ETag:
+              schema:
+                type: string
+              description: Сильный ETag ресурса
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+        default:
+          $ref: '#/components/responses/ApiError'
+      x-required-permission: workspace.preferences.write
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/WorkspacePreferences'
+  /api/v1/me/notifications:
+    get:
+      operationId: listNotifications
+      tags:
+      - A
+      description: Текущие права к субъекту и источнику до количества/страницы. Никаких текстов сообщений,
+        файлов или чужих задач.
+      parameters:
+      - *id001
+      - *id002
+      - name: unread
+        in: query
+        required: false
+        schema:
+          type: boolean
+          default: false
+      responses:
+        '200':
+          description: Успешно
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NotificationPage'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+        default:
+          $ref: '#/components/responses/ApiError'
+      x-required-permission: notifications.read
+  /api/v1/me/notifications/{eventId}:
+    patch:
+      operationId: markNotification
+      tags:
+      - A
+      description: Идемпотентное состояние прочтения только собственной доступной записи.
+      parameters:
+      - name: eventId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '204':
+          description: Выполнено
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+        default:
+          $ref: '#/components/responses/ApiError'
+      x-required-permission: notifications.write
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/NotificationReadInput'
 components:
   securitySchemes:
     bearerAuth:
@@ -4963,6 +5828,12 @@ components:
             format: uuid
           maxItems: 100
           uniqueItems: true
+        partnerTaskId:
+          type: string
+          format: uuid
+          nullable: true
+          description: Точная область назначенной работы. Для новой partner области обязательна; старые
+            записи без неё доступны только сотрудникам.
       required:
       - text
       - visibility
@@ -5019,6 +5890,12 @@ components:
           type: integer
           format: int64
           minimum: 1
+        partnerTaskId:
+          type: string
+          format: uuid
+          nullable: true
+          description: Точная область назначенной работы. Для новой partner области обязательна; старые
+            записи без неё доступны только сотрудникам.
       additionalProperties: false
       required:
       - text
@@ -5718,6 +6595,17 @@ components:
       - orders.documents.manage
       - orders.documents.approve
       - comments.manage
+      - orders.partner_tasks.read
+      - orders.partner_tasks.manage
+      - orders.partner_tasks.execute
+      - inquiries.read
+      - inquiries.write
+      - inquiries.triage
+      - inquiries.manage_all
+      - workspace.preferences.read
+      - workspace.preferences.write
+      - notifications.read
+      - notifications.write
     CurrentUser:
       type: object
       properties:
@@ -5756,6 +6644,9 @@ components:
           - audit
           - mail
           - backup
+          - document
+          - partner_task
+          - inquiry
         objectId:
           type: string
           format: uuid
@@ -6401,6 +7292,9 @@ components:
           - audit
           - mail
           - backup
+          - document
+          - partner_task
+          - inquiry
         objectId:
           type: string
           format: uuid
@@ -6863,6 +7757,12 @@ components:
           default: none
           description: Для этапа совпадает с настройкой процесса. Для материала заказа вне этапа задаётся
             явно.
+        partnerTaskId:
+          type: string
+          format: uuid
+          nullable: true
+          description: Точная область назначенной работы. Для новой partner области обязательна; старые
+            записи без неё доступны только сотрудникам.
       additionalProperties: false
       required:
       - fileId
@@ -6902,6 +7802,12 @@ components:
           type: string
           format: uuid
           nullable: true
+        partnerTaskId:
+          type: string
+          format: uuid
+          nullable: true
+          description: Точная область назначенной работы. Для новой partner области обязательна; старые
+            записи без неё доступны только сотрудникам.
       additionalProperties: false
       required: []
     DocumentVersionInput:
@@ -6998,6 +7904,12 @@ components:
           type: string
           format: uuid
           nullable: true
+        partnerTaskId:
+          type: string
+          format: uuid
+          nullable: true
+          description: Точная область назначенной работы. Для новой partner области обязательна; старые
+            записи без неё доступны только сотрудникам.
       additionalProperties: false
       required:
       - id
@@ -7245,6 +8157,11 @@ components:
           - partner
         internalRead:
           type: boolean
+        partnerTaskRead:
+          type: boolean
+          default: false
+          description: B подтверждает актуальное orders.partner_tasks.read через D. A дополнительно проверяет
+            точное назначение.
       additionalProperties: false
       required:
       - kind
@@ -7267,9 +8184,533 @@ components:
           type: string
           format: uuid
           nullable: true
+        partnerTaskId:
+          type: string
+          format: uuid
+          nullable: true
+          description: Точная область назначенной работы. Для новой partner области обязательна; старые
+            записи без неё доступны только сотрудникам.
       additionalProperties: false
       required:
       - orderId
+    PartnerTaskInput:
+      type: object
+      properties:
+        title: &id008
+          type: string
+          minLength: 1
+          maxLength: 256
+        instructions: &id009
+          type: string
+          maxLength: 10000
+          default: ''
+        requiresMaterial: &id010
+          type: boolean
+          default: true
+        deadline: &id011
+          type: string
+          format: date-time
+          nullable: true
+        deadlineDate: &id012
+          type: string
+          format: date
+          nullable: true
+        partnerId:
+          type: string
+          format: uuid
+        stageId:
+          type: string
+          format: uuid
+          nullable: true
+      additionalProperties: false
+      required:
+      - title
+      - partnerId
+      - requiresMaterial
+    PartnerTaskPatch:
+      type: object
+      properties:
+        title: *id008
+        instructions: *id009
+        requiresMaterial: *id010
+        deadline: *id011
+        deadlineDate: *id012
+      additionalProperties: false
+      required: []
+    PartnerTask:
+      type: object
+      properties:
+        title: *id008
+        instructions: *id009
+        requiresMaterial: *id010
+        deadline: *id011
+        deadlineDate: *id012
+        id:
+          type: string
+          format: uuid
+        orderId:
+          type: string
+          format: uuid
+        stageId:
+          type: string
+          format: uuid
+          nullable: true
+        partnerId:
+          type: string
+          format: uuid
+        state: *id003
+        revision:
+          type: integer
+          format: int64
+          minimum: 1
+        createdAt: &id013
+          type: string
+          format: date-time
+        updatedAt: *id013
+      additionalProperties: false
+      required:
+      - id
+      - orderId
+      - title
+      - instructions
+      - requiresMaterial
+      - state
+      - revision
+      - createdAt
+      - updatedAt
+    PartnerTaskPage:
+      type: object
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/PartnerTask'
+        totalItems:
+          type: integer
+          format: int64
+          minimum: 0
+        page:
+          type: integer
+          format: int64
+          minimum: 1
+        pageSize:
+          type: integer
+          format: int64
+          minimum: 1
+          maximum: 100
+      additionalProperties: false
+      required:
+      - data
+      - totalItems
+      - page
+      - pageSize
+    PartnerTaskAction:
+      type: object
+      properties:
+        action:
+          type: string
+          enum:
+          - accept
+          - decline
+          - submit
+          - review.complete
+          - review.rework
+          - withdraw
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 4000
+          nullable: true
+        resultText:
+          type: string
+          minLength: 1
+          maxLength: 10000
+          nullable: true
+        resultLinkIds:
+          type: array
+          items:
+            type: string
+            format: uuid
+          maxItems: 100
+          uniqueItems: true
+      additionalProperties: false
+      required:
+      - action
+    PartnerTaskHistoryEntry:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        revision:
+          type: integer
+          format: int64
+          minimum: 1
+        action:
+          type: string
+        state: *id003
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 4000
+          nullable: true
+        createdAt: *id013
+        actorId:
+          type: string
+          format: uuid
+        resultText:
+          type: string
+          minLength: 1
+          maxLength: 10000
+          nullable: true
+        results:
+          type: array
+          items:
+            type: object
+            properties:
+              linkId:
+                type: string
+                format: uuid
+              versionId:
+                type: string
+                format: uuid
+            additionalProperties: false
+            required:
+            - linkId
+            - versionId
+      additionalProperties: false
+      required:
+      - id
+      - revision
+      - action
+      - state
+      - createdAt
+    PartnerTaskHistoryPage:
+      type: object
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/PartnerTaskHistoryEntry'
+        totalItems:
+          type: integer
+          format: int64
+          minimum: 0
+        page:
+          type: integer
+          format: int64
+          minimum: 1
+        pageSize:
+          type: integer
+          format: int64
+          minimum: 1
+          maximum: 100
+      additionalProperties: false
+      required:
+      - data
+      - totalItems
+      - page
+      - pageSize
+    PartnerResultInput:
+      type: object
+      properties:
+        fileId:
+          type: string
+          format: uuid
+        versionId:
+          type: string
+          format: uuid
+      additionalProperties: false
+      required:
+      - fileId
+      - versionId
+    InquiryInput:
+      type: object
+      properties:
+        title:
+          type: string
+          minLength: 1
+          maxLength: 256
+        text:
+          type: string
+          minLength: 1
+          maxLength: 10000
+      additionalProperties: false
+      required:
+      - title
+      - text
+    Inquiry:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        title:
+          type: string
+          minLength: 1
+          maxLength: 256
+        text:
+          type: string
+          minLength: 1
+          maxLength: 10000
+        state: *id014
+        revision:
+          type: integer
+          format: int64
+          minimum: 1
+        linkedOrderId:
+          type: string
+          format: uuid
+          nullable: true
+        customerId:
+          type: string
+          format: uuid
+        assigneeId:
+          type: string
+          format: uuid
+          nullable: true
+        createdAt: *id013
+        updatedAt: *id013
+      additionalProperties: false
+      required:
+      - id
+      - title
+      - text
+      - state
+      - revision
+      - linkedOrderId
+      - createdAt
+      - updatedAt
+    InquiryPage:
+      type: object
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/Inquiry'
+        totalItems:
+          type: integer
+          format: int64
+          minimum: 0
+        page:
+          type: integer
+          format: int64
+          minimum: 1
+        pageSize:
+          type: integer
+          format: int64
+          minimum: 1
+          maximum: 100
+      additionalProperties: false
+      required:
+      - data
+      - totalItems
+      - page
+      - pageSize
+    InquiryAction:
+      type: object
+      properties:
+        action:
+          type: string
+          enum:
+          - accept
+          - reject
+          - clarify
+          - reply
+          - link
+        text:
+          type: string
+          minLength: 1
+          maxLength: 10000
+          nullable: true
+        orderId:
+          type: string
+          format: uuid
+          nullable: true
+      additionalProperties: false
+      required:
+      - action
+    InquiryHistoryEntry:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        revision:
+          type: integer
+          format: int64
+          minimum: 1
+        actorId:
+          type: string
+          format: uuid
+        actorKind:
+          type: string
+          enum:
+          - client
+          - employee
+          - administrator
+        action:
+          type: string
+          enum:
+          - create
+          - accept
+          - reject
+          - clarify
+          - reply
+          - link
+        text:
+          type: string
+          minLength: 1
+          maxLength: 10000
+          nullable: true
+        state: *id014
+        createdAt: *id013
+      additionalProperties: false
+      required:
+      - id
+      - revision
+      - actorKind
+      - action
+      - state
+      - createdAt
+    InquiryHistoryPage:
+      type: object
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/InquiryHistoryEntry'
+        totalItems:
+          type: integer
+          format: int64
+          minimum: 0
+        page:
+          type: integer
+          format: int64
+          minimum: 1
+        pageSize:
+          type: integer
+          format: int64
+          minimum: 1
+          maximum: 100
+      additionalProperties: false
+      required:
+      - data
+      - totalItems
+      - page
+      - pageSize
+    WorkspacePreferences:
+      type: object
+      properties:
+        order:
+          type: array
+          items: &id015
+            type: string
+            enum:
+            - overview
+            - participants
+            - production
+            - materials
+            - discussions
+            - history
+            - related
+          maxItems: 7
+          uniqueItems: true
+        collapsed:
+          type: array
+          items: *id015
+          maxItems: 7
+          uniqueItems: true
+        sidebarCollapsed:
+          type: boolean
+      additionalProperties: false
+      required:
+      - order
+      - collapsed
+      - sidebarCollapsed
+    WorkspacePreferencesView:
+      type: object
+      properties:
+        revision:
+          type: integer
+          format: int64
+          minimum: 0
+        data:
+          $ref: '#/components/schemas/WorkspacePreferences'
+      additionalProperties: false
+      required:
+      - revision
+      - data
+    Notification:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        orderId:
+          type: string
+          format: uuid
+          nullable: true
+        inquiryId:
+          type: string
+          format: uuid
+          nullable: true
+        partnerTaskId:
+          type: string
+          format: uuid
+          nullable: true
+        objectId:
+          type: string
+          format: uuid
+        kind:
+          type: string
+        createdAt: *id013
+        read:
+          type: boolean
+      additionalProperties: false
+      required:
+      - id
+      - orderId
+      - inquiryId
+      - partnerTaskId
+      - objectId
+      - kind
+      - createdAt
+      - read
+    NotificationPage:
+      type: object
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/Notification'
+        totalItems:
+          type: integer
+          format: int64
+          minimum: 0
+        page:
+          type: integer
+          format: int64
+          minimum: 1
+        pageSize:
+          type: integer
+          format: int64
+          minimum: 1
+          maximum: 100
+      additionalProperties: false
+      required:
+      - data
+      - totalItems
+      - page
+      - pageSize
+    NotificationReadInput:
+      type: object
+      properties:
+        read:
+          type: boolean
+      additionalProperties: false
+      required:
+      - read
   responses:
     Error400:
       description: Некорректный запрос
