@@ -1,35 +1,59 @@
 # DA — модуль A (Core/Web)
 
-Этап M0: воспроизводимая основа FastAPI + React/TypeScript. Бизнес-операции
-не реализованы, вход и данные не имитируются. Контракт — общий OpenAPI в
-`contracts/openapi.yaml` (временно в PR №1). Структура и API B/C/D не изменены.
+M1: отдельная схема PostgreSQL, Alembic, авторизация через модуль D и первая
+транзакционная операция. Поддержаны создание черновика шаблона
+`POST /api/v1/workflows` и чтение `GET /api/v1/workflows/{id}` по исходному
+OpenAPI 0.1.0; шаблон включает упорядоченные этапы, UUID, ETag. Право
+`workflows.write` или `workflows.read` проверяется через D для каждой операции,
+включая повтор с прежним Idempotency-Key. Внешним пользователям доступ
+запрещён независимо от назначенных ролей.
 
-## Локальная проверка
+Запись шаблона, этапов, истории, устойчивого события и идемпотентного ответа
+выполняется одной транзакцией. Повтор обрабатывается по пользователю,
+операции, ключу и хешу тела. Конкурентный запрос получает 409; изменение тела
+с прежним ключом — 422. Ключи не удаляются автоматически. Для сохранённого
+события фиксируются UUID, автор, время, объект, результат и correlation ID.
+Bearer и пароль в базе не сохраняются.
 
-Требуются Python 3.12, uv, Node.js 24 и npm. Lock-файлы обязательны.
+**Ограничение интеграции:** исходный AuditInput D не предусматривает
+исходное время, correlation ID и автора для отложенных событий без
+действующей пользовательской сессии. Outbox хранит все требуемые факты,
+но доставка D не включена до согласования контракта; событие не считается
+доставленным. Никаких вымышленных API или подменённых системных акторов.
+Версии опубликованных шаблонов, DAG, заказы и рабочие экраны — следующие
+этапы после согласования контрактов. Веб-экран пока технический.
+
+## Запуск и проверка
+
+Конфигурация задаётся средой общего Compose: `DA_DB_HOST`, `DA_DB_PORT`,
+`DA_DB_NAME`, `DA_DB_SCHEMA=da_core`, `DA_DB_USER=da_core`, `DA_DB_PASSWORD`,
+`DA_AUTH_URL`, `DA_INTERNAL_TOKEN`. Миграция использует отдельного
+`da_core_migrate`, которому принадлежит схема. Секреты только вне Git.
+Для подключения к D используется согласованный `GET /api/v1/auth/me` и
+`POST /internal/v1/auth/check`; адрес задаёт оператор, не клиент.
+Нет доступа к таблицам других модулей.
+
+`GET /live` — жив ли процесс; `GET /health` проверяет web assets,
+версию миграции и чтение обязательных таблиц; при отказе 503. D проверяется
+непосредственно при защищённом запросе; при отсутствии или отказе D — отказ
+без изменения БД. `/da/migrate apply` применяет совместимую Alembic-миграцию
+без пересоздания базы; повтор безопасен.
 
 ```sh
 cd modules/core-web/backend && uv sync --frozen --group dev
-uv run ruff check . && uv run mypy da_core && uv run python -m pytest -q
+uv run ruff check . && uv run mypy da_core && uv run pytest -q
+# Для реальной БД: DA_TEST_PG_BIN=/usr/lib/postgresql/17/bin uv run pytest -q
 cd ../frontend && npm ci && npm run lint && npm test && npm run build
 ```
 
 Контейнер собирается из **корня репозитория**, как предусмотрено общим
-release-driver:
+release-driver. Test target содержит PostgreSQL 17 той же версии, что и
+общий Compose. Тесты запускают изолированную временную БД по Unix socket
+без внешней сети, применяют миграцию дважды и проверяют реальные
+транзакции и запреты. Runtime не содержит PostgreSQL server.
 
 ```sh
-docker build --target test -f modules/core-web/Dockerfile -t da/core-web-test:m0 .
-docker run --rm --network none da/core-web-test:m0
-docker build --target runtime -f modules/core-web/Dockerfile -t da/core-web:m0 .
-docker run --rm --read-only --tmpfs /tmp -p 127.0.0.1:8080:8080 da/core-web:m0
+docker build --target test -f modules/core-web/Dockerfile -t da/core-web-test:m1 .
+docker run --rm --network none --tmpfs /tmp da/core-web-test:m1
+docker build --target runtime -f modules/core-web/Dockerfile -t da/core-web:m1 .
 ```
-
-`GET /live` — жив ли процесс; `GET /health` — доступна собранная веб-оболочка.
-`/da/health` — проверка готовности для общего CI/CD.
-`/da/migrate apply` на M0 не изменяет БД. На M1 будут отдельная схема A,
-роль A и версионные миграции Alembic. До подключения БД необходимо
-согласовать изоляцию ролей в общем deploy: текущий черновик использует
-одного пользователя da. Не выдавать модулям общие привилегии.
-
-Общий UI-kit и токены брендбука подключаются при создании рабочих экранов;
-M0 содержит только честный технический экран, не демонстрацию функций.

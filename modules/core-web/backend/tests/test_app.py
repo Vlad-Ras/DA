@@ -16,7 +16,8 @@ def built_web(tmp_path: Path) -> Path:
 def test_health_and_root(tmp_path: Path) -> None:
     client = TestClient(create_app(built_web(tmp_path)))
     assert client.get("/live").status_code == 200
-    assert client.get("/health").json() == {"status": "ok"}
+    assert client.get("/health").status_code == 503
+    assert client.get("/health").json()["code"] == "DB_UNAVAILABLE"
     assert "DA" in client.get("/").text
     assert client.get("/assets/app.js").status_code == 200
 
