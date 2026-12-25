@@ -40,6 +40,7 @@ document_links = Table(
     Column("file_visibility", String(16), nullable=True),
     Column("file_name", String(255), nullable=True),
     Column("replaces_id", UUID(as_uuid=True), nullable=True),
+    Column("replaces_revision", BigInteger, nullable=True),
     Column("created_by", UUID(as_uuid=True), nullable=False),
     Column("revision", BigInteger, nullable=False, server_default="1"),
     Column("created_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
@@ -58,6 +59,11 @@ document_links = Table(
         name="document_replacement_fk",
     ),
     CheckConstraint("id IS DISTINCT FROM replaces_id", name="document_not_self_replace"),
+    CheckConstraint(
+        "(replaces_id IS NULL) = (replaces_revision IS NULL) AND "
+        "(replaces_revision IS NULL OR replaces_revision >= 1)",
+        name="document_replacement_revision",
+    ),
     CheckConstraint(
         "category IN ('initial','working','partner','final','other')", name="document_category"
     ),

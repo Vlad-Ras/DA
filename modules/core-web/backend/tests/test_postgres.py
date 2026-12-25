@@ -1999,6 +1999,7 @@ def test_m5_pin_unknown_reconcile_revocation_and_version_approval(local_db) -> N
                 update={
                     "version_id": version2,
                     "replaces_id": active.intent.id,
+                    "replace_match": client_approval.tag,
                 }
             )
             storage.fail_after_pin = False
@@ -2032,3 +2033,135 @@ def test_m5_pin_unknown_reconcile_revocation_and_version_approval(local_db) -> N
             await engine.dispose()
 
     asyncio.run(scenario())
+
+
+def test_m5_http_pin_receipt_scope_and_comments(local_db, monkeypatch, tmp_path) -> None:
+    owner = str(uuid4())
+    file_id, version_id = str(uuid4()), str(uuid4())
+    perms = [
+        "orders.read",
+        "orders.internal.read",
+        "orders.write",
+        "orders.documents.read",
+        "orders.documents.manage",
+        "orders.documents.approve",
+        "comments.read",
+        "comments.write",
+        "comments.manage",
+        "files.read",
+    ]
+    monkeypatch.setenv("DA_FILES_URL", "http://files:8080")
+    monkeypatch.setenv("DA_A_TO_B_TOKEN", "ci-scoped-ab")
+    monkeypatch.setenv("DA_B_TO_A_TOKEN", "ci-scoped-ba")
+
+    def d_response(request):
+        assert request.headers["Authorization"] == "Bearer fixture-m5"
+        if request.url.path == "/api/v1/auth/me":
+            return httpx.Response(
+                200,
+                json={
+                    "user": {
+                        "id": owner,
+                        "enabled": True,
+                        "kind": "employee",
+                        "login": "fixture",
+                        "displayName": "Fixture",
+                        "roleIds": [],
+                    },
+                    "permissions": perms,
+                },
+            )
+        assert request.url.path == "/internal/v1/auth/check"
+        assert json.loads(request.content)["action"] in perms
+        return httpx.Response(200, json={"allowed": True, "userId": owner})
+
+    receipts = {}
+
+    def b_response(request):
+        assert request.headers["X-Service-Token"] == "ci-scoped-ab"
+        link_id = request.url.path.split("/")[-1]
+        if request.method == "PUT":
+            assert request.headers["Authorization"] == "Bearer fixture-m5"
+            receipts[link_id] = {
+                "linkId": link_id,
+                "fileId": file_id,
+                "versionId": version_id,
+                "size": 5000,
+                "sha256": "a" * 64,
+                "ready": True,
+                "visibility": "external",
+                "name": "fixture.pdf",
+            }
+            # Response lost after durable pin.
+            raise httpx.ReadTimeout("fixture")
+        return httpx.Response(200, json=receipts[link_id])
+
+    app = create_app(
+        tmp_path,
+        auth_transport=httpx.MockTransport(d_response),
+        storage_transport=httpx.MockTransport(b_response),
+        run_outbox_worker=False,
+    )
+    headers = {"Authorization": "Bearer fixture-m5"}
+
+    def key():
+        return {**headers, "Idempotency-Key": str(uuid4())}
+
+    with TestClient(app) as client:
+        order = client.post("/api/v1/orders", json={"title": "M5 HTTP fixture"}, headers=key())
+        assert order.status_code == 201, order.text
+        oid = order.json()["id"]
+        root = f"/api/v1/orders/{oid}"
+        doc = client.post(
+            root + "/documents",
+            json={
+                "fileId": file_id,
+                "versionId": version_id,
+                "category": "working",
+                "audiences": ["internal"],
+                "approvalMode": "employee",
+            },
+            headers=key(),
+        )
+        assert doc.status_code == 202, doc.text
+        published = doc.json()
+        assert published["state"] == "pending" and published["name"] is None
+        link_id = published["id"]
+        protection = f"/internal/v1/files/{file_id}/versions/{version_id}/protection"
+        assert client.get(protection, headers={"X-Service-Token": "ci-shared"}).status_code == 403
+        assert client.get(protection, headers={"X-Service-Token": "ci-scoped-ba"}).json() == {
+            "protected": True
+        }
+        pinned = client.post(root + f"/documents/{link_id}/reconcile", headers=headers)
+        assert pinned.status_code == 200, pinned.text
+        assert pinned.json()["name"] == "fixture.pdf"
+        access = f"/internal/v1/orders/{oid}/files/{file_id}/versions/{version_id}/access/{owner}"
+        assert client.post(
+            access,
+            json={"kind": "employee", "internalRead": True},
+            headers={"X-Service-Token": "ci-scoped-ba"},
+        ).json() == {"allowed": True}
+        approval = client.post(
+            root + f"/documents/{link_id}/approvals",
+            json={"versionId": version_id, "decision": "approved"},
+            headers={**key(), "If-Match": pinned.headers["etag"]},
+        )
+        assert approval.status_code == 200, approval.text
+        assert client.get(root + f"/documents/{link_id}/approvals", headers=headers).json()[
+            "satisfied"
+        ]
+        comment = client.post(
+            root + "/comments",
+            json={
+                "text": "Fixture internal",
+                "visibility": "internal",
+                "attachmentLinkIds": [link_id],
+            },
+            headers=key(),
+        )
+        assert comment.status_code == 201, comment.text
+        assert comment.json()["attachmentLinkIds"] == [link_id]
+        assert client.get(root + "/comments", headers=headers).json()["totalItems"] == 1
+        # A never hosts B pin creation.
+        pin = f"/internal/v1/files/{file_id}/versions/{version_id}/pins/{link_id}"
+        assert client.put(pin, headers=headers).status_code in (404, 405)

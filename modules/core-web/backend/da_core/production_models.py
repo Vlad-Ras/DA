@@ -30,6 +30,7 @@ order_stages = Table(
     Column("position", BigInteger, nullable=False),
     Column("required", Boolean, nullable=False),
     Column("readiness", JSONB, nullable=False),
+    Column("approval_mode", String(16), nullable=True),
     Column("state", String(24), nullable=False),
     Column("assignee_id", UUID(as_uuid=True), nullable=True),
     Column("accepted", Boolean, nullable=False, server_default="false"),

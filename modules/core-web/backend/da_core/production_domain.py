@@ -24,6 +24,7 @@ StageName = Annotated[
     str, StringConstraints(strict=True, min_length=1, max_length=128, pattern=r"\S")
 ]
 ReadinessCondition = Literal["manual", "materials", "approvals"]
+ApprovalMode = Literal["none", "employee", "client", "both"]
 
 
 class StageSpec(BaseModel):
@@ -35,6 +36,7 @@ class StageSpec(BaseModel):
     required: StrictBool = True
     dependencies: tuple[UUID, ...] = ()
     readiness: tuple[ReadinessCondition, ...] = ("manual",)
+    approval_mode: ApprovalMode | None = None
 
 
 class ProductionGraph:

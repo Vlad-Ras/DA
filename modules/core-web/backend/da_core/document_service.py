@@ -6,7 +6,7 @@ from typing import Annotated, Any, Protocol
 from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ConfigDict, StrictBool, StringConstraints
-from sqlalchemy import exists, insert, select, update
+from sqlalchemy import exists, func, insert, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
@@ -47,6 +47,7 @@ class DocumentDraft(BaseModel):
     visibility: DocumentVisibility
     approval_mode: ApprovalMode = "none"
     replaces_id: UUID | None = None
+    replace_match: str | None = None
 
 
 class DocumentSnapshot(BaseModel):
@@ -54,10 +55,38 @@ class DocumentSnapshot(BaseModel):
     revision: int
     created_by: UUID
     replaces_id: UUID | None
+    replaces_revision: int | None = None
 
     @property
     def tag(self) -> str:
         return f'"{self.intent.id}:{self.revision}"'
+
+    def projection(self, actor: Actor) -> dict[str, Any]:
+        i = self.intent
+        data: dict[str, Any] = {
+            "id": str(i.id),
+            "fileId": str(i.file_id),
+            "versionId": str(i.version_id),
+            "category": i.category,
+            "group": i.group,
+            "required": i.required,
+            "approvalMode": i.approval_mode,
+            "state": i.state,
+            "name": i.name,
+            "size": i.size,
+            "sha256": i.sha256,
+            "revision": self.revision,
+        }
+        if actor.internal:
+            data.update(
+                {
+                    "stageId": str(i.stage_id) if i.stage_id else None,
+                    "audiences": sorted(i.visibility.audiences),
+                    "partnerId": str(i.visibility.partner_id) if i.visibility.partner_id else None,
+                    "replacesId": str(self.replaces_id) if self.replaces_id else None,
+                }
+            )
+        return data
 
 
 class FileStoragePort(Protocol):
@@ -93,6 +122,7 @@ def snapshot(row: Any) -> DocumentSnapshot:
         revision=row["revision"],
         created_by=row["created_by"],
         replaces_id=row["replaces_id"],
+        replaces_revision=row["replaces_revision"],
     )
 
 
@@ -137,6 +167,39 @@ async def validate_scope(conn: AsyncConnection, actor: Actor, intent: DocumentIn
             )
         ):
             raise not_found()
+
+
+async def validate_write_target(conn: AsyncConnection, intent: DocumentIntent) -> None:
+    if (
+        intent.approval_mode in ("employee", "both")
+        and "internal" not in intent.visibility.audiences
+    ):
+        raise ApiFailure(422, "VALIDATION_ERROR", "Сотрудник должен видеть согласуемый файл")
+    if intent.approval_mode in ("client", "both") and "client" not in intent.visibility.audiences:
+        raise ApiFailure(422, "VALIDATION_ERROR", "Клиент должен видеть согласуемый файл")
+    if intent.stage_id is None:
+        return
+    stage = (
+        (
+            await conn.execute(
+                select(order_stages).where(
+                    order_stages.c.id == intent.stage_id,
+                    order_stages.c.order_id == intent.order_id,
+                    order_stages.c.retired_at.is_(None),
+                )
+            )
+        )
+        .mappings()
+        .one_or_none()
+    )
+    if stage is None:
+        raise not_found()
+    if stage["state"] in ("completed", "skipped"):
+        raise ApiFailure(409, "STAGE_PROTECTED", "Сначала верните этап на доработку")
+    if "approvals" in stage["readiness"] and stage["approval_mode"] is None:
+        raise ApiFailure(409, "APPROVAL_MODE_REQUIRED", "Укажите режим согласования в процессе")
+    if intent.approval_mode != (stage["approval_mode"] or "none"):
+        raise ApiFailure(422, "APPROVAL_MODE_MISMATCH", "Режим согласования задаётся в процессе")
 
 
 async def get_link(conn: AsyncConnection, order_id: UUID, link_id: UUID) -> DocumentSnapshot:
@@ -262,13 +325,17 @@ class DocumentService:
             intent = DocumentIntent(
                 id=uuid4(),
                 order_id=order_id,
-                **draft.model_dump(exclude={"replaces_id"}),
+                **draft.model_dump(exclude={"replaces_id", "replace_match"}),
             )
             await validate_scope(conn, actor, intent)
+            await validate_write_target(conn, intent)
+            replacement_revision = None
             if draft.replaces_id:
                 previous = await get_link(conn, order_id, draft.replaces_id)
                 await validate_scope(conn, actor, previous.intent)
                 require_active(previous.intent)
+                etag_check(draft.replace_match, previous.tag)
+                replacement_revision = previous.revision
                 if (
                     previous.intent.file_id != intent.file_id
                     or previous.intent.version_id == intent.version_id
@@ -298,6 +365,7 @@ class DocumentService:
                             approval_mode=intent.approval_mode,
                             state="pending",
                             replaces_id=draft.replaces_id,
+                            replaces_revision=replacement_revision,
                             created_by=actor.id,
                             created_at=now,
                             updated_at=now,
@@ -332,11 +400,18 @@ class DocumentService:
             if current.intent.state == "active":
                 return current
             writeable(order)
+            await validate_write_target(conn, current.intent)
             previous = None
             if current.replaces_id:
                 previous = await get_link(conn, current.intent.order_id, current.replaces_id)
                 await validate_scope(conn, actor, previous.intent)
                 require_active(previous.intent)
+                if previous.revision != current.replaces_revision:
+                    raise ApiFailure(
+                        412,
+                        "STALE_VERSION",
+                        "Исходная связь изменилась; закрепление сохранено до сверки",
+                    )
             now = self.clock()
             if previous:
                 retired = (
@@ -510,6 +585,7 @@ class DocumentService:
             if reservation.prior is not None:
                 return reservation.prior
             writeable(order)
+            await validate_write_target(conn, current.intent)
             etag_check(if_match, current.tag)
             if decision not in ("approved", "rejected") or (
                 reason is not None and len(reason) > 4000
@@ -607,6 +683,7 @@ class DocumentService:
                 return operation.prior
             writeable(order)
             require_active(current.intent)
+            await validate_write_target(conn, current.intent)
             etag_check(if_match, current.tag)
             now = self.clock()
             row = (
@@ -632,3 +709,275 @@ class DocumentService:
             await record(conn, actor, current, result, "document.retire", now, correlation)
             await store_key(conn, actor, operation, result)
             return result
+
+    async def list_links(
+        self,
+        actor: Actor,
+        order_id: UUID,
+        page: int,
+        size: int,
+        stage_id: UUID | None,
+    ) -> dict[str, Any]:
+        actor.require("orders.documents.read")
+        if page < 1 or not 1 <= size <= 100 or (page - 1) * size > 2**63 - 1:
+            raise ApiFailure(422, "VALIDATION_ERROR", "Некорректная страница")
+        if actor.internal and not actor.full_view or actor.kind == "partner":
+            raise forbidden()
+        conditions = [document_links.c.order_id == order_id]
+        if actor.internal:
+            conditions.extend(
+                [document_links.c.visible_internal.is_(True), document_links.c.state != "cancelled"]
+            )
+        else:
+            conditions.extend(
+                [document_links.c.visible_client.is_(True), document_links.c.state == "active"]
+            )
+            if stage_id is not None:
+                raise forbidden()  # No external discovery of internal stage UUIDs.
+        if stage_id is not None:
+            conditions.append(document_links.c.stage_id == stage_id)
+        async with self.engine.connect() as conn:
+            await conn.execution_options(isolation_level="REPEATABLE READ")
+            async with conn.begin():
+                await find(conn, actor, order_id)
+                count = await conn.scalar(
+                    select(func.count()).select_from(document_links).where(*conditions)
+                )
+                rows = (
+                    await conn.execute(
+                        select(document_links)
+                        .where(*conditions)
+                        .order_by(document_links.c.created_at, document_links.c.id)
+                        .offset((page - 1) * size)
+                        .limit(size)
+                    )
+                ).mappings()
+                return {
+                    "data": [snapshot(row).projection(actor) for row in rows],
+                    "totalItems": count,
+                    "page": page,
+                    "pageSize": size,
+                }
+
+    async def replace(
+        self,
+        actor: Actor,
+        order_id: UUID,
+        link_id: UUID,
+        new_version: UUID,
+        key: str,
+        if_match: str | None,
+        correlation: UUID,
+        bearer: str,
+    ) -> DocumentSnapshot:
+        actor = await self._fresh(actor, bearer)
+        current = await self.pending_for_actor(actor, order_id, link_id)
+        old = current.intent
+        draft = DocumentDraft(
+            file_id=old.file_id,
+            version_id=new_version,
+            stage_id=old.stage_id,
+            category=old.category,
+            group=old.group,
+            required=old.required,
+            visibility=old.visibility,
+            approval_mode=old.approval_mode,
+            replaces_id=link_id,
+            replace_match=if_match,
+        )
+        return await self.attach(actor, order_id, draft, key, correlation, bearer)
+
+    async def patch_link(
+        self,
+        actor: Actor,
+        order_id: UUID,
+        link_id: UUID,
+        changes: dict[str, Any],
+        key: str,
+        if_match: str | None,
+        correlation: UUID,
+    ) -> DocumentSnapshot:
+        manage(actor)
+        if not changes or changes.keys() - {"category", "group", "required", "visibility"}:
+            raise ApiFailure(422, "VALIDATION_ERROR", "Нет допустимых изменений")
+        canonical = dict(changes)
+        if "visibility" in canonical:
+            vis = canonical["visibility"]
+            canonical["visibility"] = {
+                "audiences": sorted(vis.audiences),
+                "partner_id": str(vis.partner_id) if vis.partner_id else None,
+            }
+        async with self.engine.begin() as conn:
+            await find(conn, actor, order_id)
+            operation = await reserve(
+                conn,
+                actor,
+                f"patch-document:{order_id}:{link_id}",
+                key,
+                {**canonical, "if_match": if_match},
+                DocumentSnapshot,
+            )
+            order = await find(conn, actor, order_id, lock=True)
+            current = await get_link(conn, order_id, link_id)
+            await validate_scope(conn, actor, current.intent)
+            if operation.prior is not None:
+                return current
+            writeable(order)
+            require_active(current.intent)
+            await validate_write_target(conn, current.intent)
+            etag_check(if_match, current.tag)
+            desired = DocumentIntent.model_validate({**current.intent.model_dump(), **changes})
+            await validate_scope(conn, actor, desired)
+            if desired.file_visibility == "internal" and desired.visibility.audiences - {
+                "internal"
+            }:
+                raise forbidden()
+            if (
+                desired.approval_mode in ("employee", "both")
+                and "internal" not in desired.visibility.audiences
+            ):
+                raise ApiFailure(
+                    422, "VALIDATION_ERROR", "Сотрудник должен видеть согласуемый файл"
+                )
+            if (
+                desired.approval_mode in ("client", "both")
+                and "client" not in desired.visibility.audiences
+            ):
+                raise ApiFailure(422, "VALIDATION_ERROR", "Клиент должен видеть согласуемый файл")
+            duplicate = await conn.scalar(
+                select(
+                    exists(
+                        select(document_links.c.id).where(
+                            document_links.c.id != link_id,
+                            document_links.c.order_id == order_id,
+                            document_links.c.stage_id.is_not_distinct_from(desired.stage_id),
+                            document_links.c.file_id == desired.file_id,
+                            document_links.c.version_id == desired.version_id,
+                            document_links.c.category == desired.category,
+                            document_links.c.group_name.is_not_distinct_from(desired.group),
+                            document_links.c.partner_id.is_not_distinct_from(
+                                desired.visibility.partner_id
+                            ),
+                            document_links.c.state.in_(("active", "pending")),
+                        )
+                    )
+                )
+            )
+            if duplicate:
+                raise ApiFailure(409, "DOCUMENT_EXISTS", "Версия уже связана с этой областью")
+            now = self.clock()
+            row = (
+                (
+                    await conn.execute(
+                        update(document_links)
+                        .where(document_links.c.id == link_id)
+                        .values(
+                            category=desired.category,
+                            group_name=desired.group,
+                            required=desired.required,
+                            visible_internal="internal" in desired.visibility.audiences,
+                            visible_client="client" in desired.visibility.audiences,
+                            partner_id=desired.visibility.partner_id,
+                            revision=current.revision + 1,
+                            updated_at=now,
+                        )
+                        .returning(*document_links.c)
+                    )
+                )
+                .mappings()
+                .one()
+            )
+            result = snapshot(row)
+            await record(conn, actor, current, result, "document.patch", now, correlation)
+            await store_key(conn, actor, operation, result)
+            return result
+
+    async def list_approvals(
+        self,
+        actor: Actor,
+        order_id: UUID,
+        link_id: UUID,
+    ) -> dict[str, Any]:
+        actor.require("orders.documents.read")
+        async with self.engine.begin() as conn:
+            await find(conn, actor, order_id, lock=True)
+            current = await get_link(conn, order_id, link_id)
+            await validate_scope(conn, actor, current.intent)
+            if not actor.internal:
+                require_active(current.intent)
+            rows = (
+                (
+                    await conn.execute(
+                        select(document_approvals)
+                        .where(
+                            document_approvals.c.link_id == link_id,
+                            document_approvals.c.version_id == current.intent.version_id,
+                        )
+                        .order_by(document_approvals.c.revision)
+                    )
+                )
+                .mappings()
+                .all()
+            )
+            return {
+                "satisfied": current.intent.state == "active"
+                and approval_satisfied(
+                    current.intent.approval_mode,
+                    link_id,
+                    current.intent.version_id,
+                    (
+                        ApprovalDecision.model_validate(
+                            {k: r[k] for k in ApprovalDecision.model_fields}
+                        )
+                        for r in rows
+                    ),
+                ),
+                "data": [
+                    {
+                        "id": str(r["id"]),
+                        "versionId": str(r["version_id"]),
+                        "actorId": str(r["actor_id"]),
+                        "role": r["role"],
+                        "decision": r["decision"],
+                        "reason": r["reason"] if actor.internal or r["role"] == "client" else None,
+                        "createdAt": r["occurred_at"].isoformat().replace("+00:00", "Z"),
+                    }
+                    for r in rows
+                ],
+            }
+
+    async def version_access(
+        self, actor: Actor, order_id: UUID, file_id: UUID, version_id: UUID
+    ) -> bool:
+        if actor.kind == "partner" or actor.internal and not actor.full_view:
+            return False
+        async with self.engine.connect() as conn:
+            await conn.execution_options(isolation_level="REPEATABLE READ")
+            async with conn.begin():
+                try:
+                    await find(conn, actor, order_id)
+                except ApiFailure as failure:
+                    if failure.status == 404:
+                        return False
+                    raise
+                return bool(
+                    await conn.scalar(
+                        select(
+                            exists(
+                                select(document_links.c.id).where(
+                                    document_links.c.order_id == order_id,
+                                    document_links.c.file_id == file_id,
+                                    document_links.c.version_id == version_id,
+                                    document_links.c.state.in_(
+                                        ("active", "retired") if actor.internal else ("active",)
+                                    ),
+                                    (
+                                        document_links.c.visible_internal
+                                        if actor.internal
+                                        else document_links.c.visible_client
+                                    ).is_(True),
+                                )
+                            )
+                        )
+                    )
+                )

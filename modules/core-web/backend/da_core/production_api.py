@@ -9,6 +9,7 @@ from pydantic import Field, StrictStr
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from da_core.auth import AuthClient
+from da_core.document_service import FileStoragePort
 from da_core.errors import ApiFailure, unavailable
 from da_core.order_api import (
     Input,
@@ -82,6 +83,7 @@ def stage_spec(spec: StageSpec, positions: dict[UUID, int]) -> dict[str, Any]:
         "position": spec.position,
         "required": spec.required,
         "readiness": list(spec.readiness),
+        "approvalMode": spec.approval_mode,
         "dependsOnPositions": sorted(positions[d] for d in spec.dependencies),
     }
 
@@ -126,10 +128,13 @@ def stage_view(
 
 
 def build_production_router(
-    auth: AuthClient, engine: AsyncEngine | None, order_service: OrderService | None
+    auth: AuthClient,
+    engine: AsyncEngine | None,
+    order_service: OrderService | None,
+    storage: FileStoragePort | None = None,
 ) -> APIRouter:
     router = APIRouter()
-    service = ProductionService(order_service) if order_service else None
+    service = ProductionService(order_service, storage) if order_service else None
 
     def pool() -> AsyncEngine:
         if engine is None:

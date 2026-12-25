@@ -9,6 +9,12 @@ depends_on = None
 
 
 def upgrade() -> None:
+    for table in ("workflow_draft_stages", "order_stages"):
+        op.execute(f"""
+            ALTER TABLE da_core.{table}
+            ADD COLUMN approval_mode varchar(16)
+            CHECK(approval_mode IN ('none','employee','client','both'))
+        """)
     op.execute("""
         CREATE TABLE da_core.document_links (
             id uuid PRIMARY KEY,
@@ -20,7 +26,7 @@ def upgrade() -> None:
             approval_mode varchar(16) NOT NULL, state varchar(16) NOT NULL,
             file_size bigint, sha256 varchar(64),
             file_visibility varchar(16), file_name varchar(255),
-            replaces_id uuid, created_by uuid NOT NULL,
+            replaces_id uuid, replaces_revision bigint, created_by uuid NOT NULL,
             revision bigint NOT NULL DEFAULT 1,
             created_at timestamptz NOT NULL DEFAULT now(),
             updated_at timestamptz NOT NULL DEFAULT now(),
@@ -32,6 +38,10 @@ def upgrade() -> None:
             CONSTRAINT document_replacement_fk FOREIGN KEY(order_id,replaces_id)
                 REFERENCES da_core.document_links(order_id,id),
             CONSTRAINT document_not_self_replace CHECK(id IS DISTINCT FROM replaces_id),
+            CONSTRAINT document_replacement_revision CHECK(
+                (replaces_id IS NULL) = (replaces_revision IS NULL)
+                AND (replaces_revision IS NULL OR replaces_revision >= 1)
+            ),
             CONSTRAINT document_category CHECK(
                 category IN ('initial','working','partner','final','other')),
             CONSTRAINT document_approval_mode CHECK(
@@ -166,9 +176,10 @@ def upgrade() -> None:
                 RAISE EXCEPTION 'Document links are retained';
             END IF;
             IF ROW(OLD.id,OLD.order_id,OLD.stage_id,OLD.file_id,OLD.version_id,
-                   OLD.created_by,OLD.created_at,OLD.replaces_id,OLD.approval_mode)
+                   OLD.created_by,OLD.created_at,OLD.replaces_id,OLD.replaces_revision,OLD.approval_mode)
                 IS DISTINCT FROM ROW(NEW.id,NEW.order_id,NEW.stage_id,NEW.file_id,NEW.version_id,
-                   NEW.created_by,NEW.created_at,NEW.replaces_id,NEW.approval_mode) THEN
+                   NEW.created_by,NEW.created_at,NEW.replaces_id,
+                   NEW.replaces_revision,NEW.approval_mode) THEN
                 RAISE EXCEPTION 'Document version identity is immutable';
             END IF;
             IF OLD.state IN ('active','retired') AND ROW(OLD.file_size,OLD.sha256,

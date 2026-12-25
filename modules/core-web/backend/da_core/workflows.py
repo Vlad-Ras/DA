@@ -22,7 +22,7 @@ from da_core.errors import ApiFailure, etag_check, not_found
 from da_core.idempotency import reserve
 from da_core.models import history, idempotency, outbox, stages, workflows
 from da_core.orders_domain import Actor, invalid
-from da_core.production_domain import ProductionGraph, ReadinessCondition, StageSpec
+from da_core.production_domain import ApprovalMode, ProductionGraph, ReadinessCondition, StageSpec
 
 Name = Annotated[str, StringConstraints(min_length=1, max_length=128, pattern=r"\S")]
 
@@ -34,6 +34,7 @@ class DraftStageInput(BaseModel):
     position: Annotated[StrictInt, Field(ge=0, le=9223372036854775807)]
     required: StrictBool = True
     readiness: list[ReadinessCondition] = ["manual"]
+    approvalMode: ApprovalMode | None = None
     dependsOnPositions: list[Annotated[StrictInt, Field(ge=0)]] | None = None
 
 
@@ -62,6 +63,7 @@ class WorkflowInput(BaseModel):
                     position=stage.position,
                     required=stage.required,
                     readiness=tuple(stage.readiness),
+                    approval_mode=stage.approvalMode,
                     dependencies=tuple(ids[d] for d in deps),
                 )
             )
@@ -168,6 +170,7 @@ async def create_workflow(
                     "required": stage.required,
                     "dependencies": [str(stage_ids[d]) for d in stage.dependsOnPositions or []],
                     "readiness": stage.readiness,
+                    "approval_mode": stage.approvalMode,
                 }
                 for stage in stage_rows
             ],
@@ -291,6 +294,7 @@ async def read_drafts(conn: AsyncConnection, ids: list[UUID]) -> list[WorkflowRe
                         "position": s["position"],
                         "required": s["required"],
                         "readiness": s["readiness"],
+                        "approvalMode": s["approval_mode"],
                         "dependsOnPositions": [positions[str(i)] for i in s["dependencies"]]
                         if s["dependencies"] is not None
                         else None,
@@ -401,6 +405,7 @@ async def mutate_workflow(
                             "position": s.position,
                             "required": s.required,
                             "readiness": s.readiness,
+                            "approval_mode": s.approvalMode,
                             "dependencies": [
                                 str(ids[d])
                                 for d in (
