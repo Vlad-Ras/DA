@@ -17,7 +17,14 @@ mode=$(stat -c %a "$DA_SECRETS")
 [[ "${DOCKER_HOST:-}" == "unix:///run/user/$(id -u)/docker.sock" ]]
 docker info --format '{{json .SecurityOptions}} {{.CgroupVersion}} {{.CgroupDriver}}' | grep -Eq 'rootless.* 2 systemd$' ||
   { echo 'Rootless Docker with systemd cgroup v2 is required'; exit 1; }
-mkdir -p "$DA_STATE/tags" "$DA_STATE/backups"
+DA_BACKUP_DIR=/mnt/backups/da/postgresql
+# Never fall through to the SSD when the old HDD is absent.
+mountpoint -q /mnt/backups || { echo 'DA backup disk is not mounted'; exit 1; }
+[[ -d "$DA_BACKUP_DIR" && -w "$DA_BACKUP_DIR" ]] ||
+  { echo 'DA backup directory is not writable'; exit 1; }
+[[ "$(findmnt -n -o TARGET --target "$DA_BACKUP_DIR")" == /mnt/backups ]] ||
+  { echo 'DA backup directory is not on Hitachi'; exit 1; }
+mkdir -p "$DA_STATE/tags"
 tags="$DA_STATE/tags/$sha.env"
 all_modules=(admin-security core-web files)
 modules=()
@@ -32,7 +39,7 @@ dc() {
 }
 db() { dc exec -T db "$@"; }
 backup_db() {
-  local backup="$DA_STATE/backups/da-$(date -u +%Y%m%dT%H%M%SZ)-$sha.dump"
+  local backup="$DA_BACKUP_DIR/da-$(date -u +%Y%m%dT%H%M%SZ)-$sha.dump"
   db pg_dump -Fc -U da -d da > "$backup.tmp"
   test -s "$backup.tmp"
   db pg_restore -l < "$backup.tmp" >/dev/null
@@ -99,6 +106,15 @@ builder() {
     { echo 'Builder resource limits not verified'; exit 1; }
 }
 prepare() {
+  if [[ " ${modules[*]} " == *" files "* || " ${modules[*]} " == *" admin-security "* ]]; then
+    mountpoint -q /mnt/storage || { echo 'DA file disk is not mounted'; exit 1; }
+    [[ -d /mnt/storage/da/files && "$(findmnt -n -o TARGET --target /mnt/storage/da/files)" == /mnt/storage ]] ||
+      { echo 'DA file directory is not on Toshiba'; exit 1; }
+  fi
+  if [[ " ${modules[*]} " == *" admin-security "* ]]; then
+    [[ -d /mnt/backups/da/files && "$(findmnt -n -o TARGET --target /mnt/backups/da/files)" == /mnt/backups ]] ||
+      { echo 'DA file backup directory is not on Hitachi'; exit 1; }
+  fi
   builder
   make_tags
   dc config --quiet

@@ -77,7 +77,12 @@ services:
       DA_DB_PASSWORD: "${DA_FILES_DB_PASSWORD:?set in private env}"
       DA_FILES_ROOT: /data/files
       DA_FILE_QUOTA_BYTES: "${DA_FILE_QUOTA_BYTES:-32212254720}"
-    volumes: [file-data:/data/files]
+    volumes:
+      - type: bind
+        source: /mnt/storage/da/files
+        target: /data/files
+        bind:
+          create_host_path: false
     mem_limit: 512m
   admin-security:
     <<: *app
@@ -91,8 +96,17 @@ services:
       DA_AUTH_SECRET: "${DA_AUTH_SECRET:?set in private env}"
       DA_BACKUP_ROOT: /data/backups
     volumes:
-      - backup-data:/data/backups
-      - file-data:/data/files:ro
+      - type: bind
+        source: /mnt/backups/da/files
+        target: /data/backups
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /mnt/storage/da/files
+        target: /data/files
+        read_only: true
+        bind:
+          create_host_path: false
     mem_limit: 512m
   core-web-migrate:
     <<: *migrate
@@ -129,5 +143,3 @@ services:
     mem_limit: 128m
 volumes:
   postgres-data:
-  file-data:
-  backup-data:
