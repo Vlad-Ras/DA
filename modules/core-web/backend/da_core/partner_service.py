@@ -111,33 +111,6 @@ async def select_task(
     return task
 
 
-async def task_grant(conn: AsyncConnection, actor: Actor, order_id: UUID, task_id: UUID) -> bool:
-    """Source of truth for external partner file/comment authorization."""
-    if actor.kind != "partner" or "orders.partner_tasks.read" not in actor.permissions:
-        return False
-    return bool(
-        await conn.scalar(
-            select(
-                exists(
-                    select(partner_tasks.c.id).where(
-                        partner_tasks.c.id == task_id,
-                        partner_tasks.c.order_id == order_id,
-                        partner_tasks.c.partner_id == actor.id,
-                        partner_tasks.c.state != "withdrawn",
-                        exists(
-                            select(participants.c.user_id).where(
-                                participants.c.order_id == order_id,
-                                participants.c.user_id == actor.id,
-                                participants.c.kind == "partner",
-                            )
-                        ),
-                    )
-                )
-            )
-        )
-    )
-
-
 async def remember(
     conn: AsyncConnection,
     actor: Actor,
@@ -365,6 +338,7 @@ class PartnerTaskService:
                         document_links.c.id.in_(links),
                         document_links.c.state == "active",
                         document_links.c.category == "partner",
+                        document_links.c.created_by == task.partner_id,
                     )
                 )
             )

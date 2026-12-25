@@ -941,7 +941,9 @@ def test_m2_real_http_cycle_and_verified_membership(
         assert "description" not in customer.json()
         assert len(customer.json()["characteristics"]) == 1
         partner = client.get(url, headers=headers("partner"))
-        assert partner.status_code == 200 and partner.json()["characteristics"] == []
+        assert (
+            partner.status_code == 404
+        )  # M6 partner works in exact task scope, not the order card.
         assert client.get(url, headers=headers("administrator")).status_code == 404
         assert (
             client.get("/api/v1/orders", headers=headers("administrator")).json()["totalItems"] == 0
@@ -1667,6 +1669,7 @@ def test_patch_preserves_invisible_characteristics(local_db: dict[str, str]) -> 
 
 def test_m5_discussion_visibility_history_and_draft_protection(local_db) -> None:
     from datetime import UTC, datetime
+    from unittest.mock import AsyncMock
     from uuid import UUID
     from zoneinfo import ZoneInfo
 
@@ -1679,6 +1682,8 @@ def test_m5_discussion_visibility_history_and_draft_protection(local_db) -> None
     from da_core.materials_domain import DiscussionScope
     from da_core.order_service import OrderService
     from da_core.orders_domain import Actor, OrderDraft, VerifiedParty
+    from da_core.partner_domain import PartnerTaskDraft
+    from da_core.partner_service import PartnerTaskService
 
     employee = Actor(
         uuid4(),
@@ -1693,6 +1698,8 @@ def test_m5_discussion_visibility_history_and_draft_protection(local_db) -> None
                 "comments.read",
                 "comments.write",
                 "comments.manage",
+                "orders.partner_tasks.read",
+                "orders.partner_tasks.manage",
             }
         ),
     )
@@ -1735,11 +1742,22 @@ def test_m5_discussion_visibility_history_and_draft_protection(local_db) -> None
             )
             assert replay == visible
             for index, person in enumerate((partner, other_partner)):
+                tasks = PartnerTaskService(engine, lambda: datetime.now(UTC), AsyncMock())
+                task = await tasks.create(
+                    employee,
+                    order_id,
+                    PartnerTaskDraft(partner_id=person.id, title="Fixture task"),
+                    VerifiedParty(person.id, "partner"),
+                    f"m6-fixture-task-{index}",
+                    uuid4(),
+                )
                 await discussion.create(
                     employee,
                     order_id,
                     CommentDraft(
-                        scope=DiscussionScope(audience="partner", partner_id=person.id),
+                        scope=DiscussionScope(
+                            audience="partner", partner_id=person.id, partner_task_id=task.id
+                        ),
                         text=f"partner-only-{index}",
                     ),
                     f"m5-discussion-partner-{index}",

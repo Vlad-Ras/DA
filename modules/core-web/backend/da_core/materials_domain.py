@@ -36,6 +36,7 @@ class DocumentVisibility(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
     audiences: frozenset[Audience]
     partner_id: UUID | None = None
+    partner_task_id: UUID | None = None
 
     @model_validator(mode="after")
     def consistent(self) -> "DocumentVisibility":
@@ -43,6 +44,8 @@ class DocumentVisibility(BaseModel):
             raise ValueError("Укажите видимость документа")
         if ("partner" in self.audiences) != (self.partner_id is not None):
             raise ValueError("Для партнёрской области нужен один конкретный партнёр")
+        if self.partner_task_id is not None and self.partner_id is None:
+            raise ValueError("Задание требует партнёрскую область")
         return self
 
 
@@ -50,12 +53,15 @@ class DiscussionScope(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
     audience: Audience
     partner_id: UUID | None = None
+    partner_task_id: UUID | None = None
     stage_id: UUID | None = None
 
     @model_validator(mode="after")
     def consistent(self) -> "DiscussionScope":
         if (self.audience == "partner") != (self.partner_id is not None):
             raise ValueError("Для партнёрского обсуждения нужен конкретный партнёр")
+        if self.partner_task_id is not None and self.partner_id is None:
+            raise ValueError("Задание требует партнёрскую область")
         return self
 
 
@@ -66,7 +72,12 @@ def can_see_discussion(actor: Actor, scope: DiscussionScope, *, partner_task_acc
     if actor.kind == "client":
         return scope.audience == "client"
     if actor.kind == "partner":
-        return scope.audience == "partner" and scope.partner_id == actor.id and partner_task_access
+        return (
+            scope.audience == "partner"
+            and scope.partner_id == actor.id
+            and scope.partner_task_id is not None
+            and partner_task_access
+        )
     return False
 
 
@@ -81,6 +92,7 @@ def can_see_document(
         return (
             "partner" in visibility.audiences
             and visibility.partner_id == actor.id
+            and visibility.partner_task_id is not None
             and partner_task_access
         )
     return False
@@ -89,7 +101,11 @@ def can_see_document(
 def attachment_visible(visibility: DocumentVisibility, scope: DiscussionScope) -> bool:
     """All intended recipients of the discussion must have document visibility."""
     return scope.audience in visibility.audiences and (
-        scope.audience != "partner" or visibility.partner_id == scope.partner_id
+        scope.audience != "partner"
+        or (
+            visibility.partner_id == scope.partner_id
+            and visibility.partner_task_id == scope.partner_task_id
+        )
     )
 
 

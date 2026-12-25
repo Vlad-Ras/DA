@@ -28,9 +28,9 @@ from da_core.materials_domain import (
 )
 from da_core.models import idempotency, outbox
 from da_core.notification_events import enqueue
-from da_core.order_models import participants
 from da_core.order_service import find
 from da_core.orders_domain import Actor, invalid
+from da_core.partner_access import task_grant, validate_target
 from da_core.production_models import order_stages
 
 CommentBody = Annotated[
@@ -52,6 +52,7 @@ class CommentSnapshot(BaseModel):
     author_id: UUID
     audience: Audience
     partner_id: UUID | None
+    partner_task_id: UUID | None = None
     text: CommentBody
     attachment_ids: list[UUID]
     revision: int
@@ -66,7 +67,10 @@ class CommentSnapshot(BaseModel):
     @property
     def scope(self) -> DiscussionScope:
         return DiscussionScope(
-            audience=self.audience, partner_id=self.partner_id, stage_id=self.stage_id
+            audience=self.audience,
+            partner_id=self.partner_id,
+            partner_task_id=self.partner_task_id,
+            stage_id=self.stage_id,
         )
 
     def projection(self) -> dict[str, Any]:
@@ -78,6 +82,7 @@ class CommentSnapshot(BaseModel):
             "audience": self.audience,
             "partnerId": str(self.partner_id) if self.partner_id else None,
             "stageId": str(self.stage_id) if self.stage_id else None,
+            **({"partnerTaskId": str(self.partner_task_id)} if self.partner_task_id else {}),
             "attachmentLinkIds": [str(i) for i in self.attachment_ids],
             "createdAt": self.created_at.isoformat().replace("+00:00", "Z"),
             "updatedAt": self.updated_at.isoformat().replace("+00:00", "Z"),
@@ -93,24 +98,23 @@ def visibility_from_row(row: Any) -> DocumentVisibility:
         audiences.add("client")
     if row["partner_id"] is not None:
         audiences.add("partner")
-    return DocumentVisibility(audiences=frozenset(audiences), partner_id=row["partner_id"])
+    return DocumentVisibility(
+        audiences=frozenset(audiences),
+        partner_id=row["partner_id"],
+        partner_task_id=row["partner_task_id"],
+    )
 
 
 async def select_scope(
     conn: AsyncConnection, actor: Actor, order_id: UUID, scope: DiscussionScope, *, writing: bool
 ) -> None:
-    if not can_see_discussion(actor, scope, partner_task_access=False):
+    grant = await task_grant(conn, actor, order_id, scope.partner_task_id)
+    if not can_see_discussion(actor, scope, partner_task_access=grant):
         raise forbidden()
     if writing and scope.partner_id is not None:
-        partner = await conn.scalar(
-            select(participants.c.user_id).where(
-                participants.c.order_id == order_id,
-                participants.c.user_id == scope.partner_id,
-                participants.c.kind == "partner",
-            )
+        await validate_target(
+            conn, order_id, scope.partner_id, scope.partner_task_id, scope.stage_id
         )
-        if partner is None:
-            raise not_found()
     if scope.stage_id is not None and writing:
         stage = await conn.scalar(
             select(order_stages.c.id).where(
@@ -121,7 +125,7 @@ async def select_scope(
         )
         if stage is None:
             raise not_found()
-        if not actor.internal:
+        if actor.kind == "client":
             # An external caller cannot probe the UUID of an internal stage.
             permitted = await conn.scalar(
                 select(
@@ -154,6 +158,7 @@ async def load_comments(
     if not ids:
         return []
     attachments: dict[UUID, list[UUID]] = defaultdict(list)
+    grants: dict[UUID, bool] = {}
     by_id = {row["id"]: row for row in rows}
     for row in (
         await conn.execute(
@@ -165,14 +170,24 @@ async def load_comments(
     ).mappings():
         base = by_id[row["comment_id"]]
         scope = DiscussionScope(
-            audience=base["audience"], partner_id=base["partner_id"], stage_id=base["stage_id"]
+            audience=base["audience"],
+            partner_id=base["partner_id"],
+            partner_task_id=base["partner_task_id"],
+            stage_id=base["stage_id"],
         )
+        grant = False
+        if filter_attachments and actor.kind == "partner" and scope.partner_task_id is not None:
+            if scope.partner_task_id not in grants:
+                grants[scope.partner_task_id] = await task_grant(
+                    conn, actor, base["order_id"], scope.partner_task_id
+                )
+            grant = grants[scope.partner_task_id]
         if (
             not filter_attachments
             or row["state"] == "active"
             and attachment_visible(visibility_from_row(row), scope)
             and "orders.documents.read" in actor.permissions
-            and can_see_document(actor, visibility_from_row(row), partner_task_access=False)
+            and can_see_document(actor, visibility_from_row(row), partner_task_access=grant)
         ):
             attachments[row["comment_id"]].append(row["id"])
     return [
@@ -199,11 +214,12 @@ async def current_attachment_projection(
             )
         )
     ).mappings()
+    grant = await task_grant(conn, actor, snapshot.order_id, snapshot.partner_task_id)
     visible = {
         row["id"]
         for row in rows
         if attachment_visible(visibility_from_row(row), snapshot.scope)
-        and can_see_document(actor, visibility_from_row(row), partner_task_access=False)
+        and can_see_document(actor, visibility_from_row(row), partner_task_access=grant)
     }
     return snapshot.model_copy(
         update={"attachment_ids": [i for i in snapshot.attachment_ids if i in visible]}
@@ -235,9 +251,10 @@ async def checked_attachments(
         .mappings()
         .all()
     )
+    grant = await task_grant(conn, actor, order_id, scope.partner_task_id)
     if len(rows) != len(link_ids) or any(
         not attachment_visible(visibility_from_row(row), scope)
-        or not can_see_document(actor, visibility_from_row(row), partner_task_access=False)
+        or not can_see_document(actor, visibility_from_row(row), partner_task_access=grant)
         for row in rows
     ):
         raise invalid("Вложение не существует или недоступно всем участникам обсуждения")
@@ -381,6 +398,7 @@ class DiscussionService:
                             author_id=actor.id,
                             audience=draft.scope.audience,
                             partner_id=draft.scope.partner_id,
+                            partner_task_id=draft.scope.partner_task_id,
                             body=draft.text,
                             created_at=now,
                             updated_at=now,
@@ -399,22 +417,45 @@ class DiscussionService:
             return await current_attachment_projection(conn, actor, result)
 
     async def list_comments(
-        self, actor: Actor, order_id: UUID, page: int, page_size: int, stage_id: UUID | None = None
+        self,
+        actor: Actor,
+        order_id: UUID,
+        page: int,
+        page_size: int,
+        stage_id: UUID | None = None,
+        partner_task_id: UUID | None = None,
     ) -> dict[str, Any]:
         actor.require("comments.read")
         if page < 1 or not 1 <= page_size <= 100 or (page - 1) * page_size > 2**63 - 1:
             raise invalid("Некорректная страница")
-        if actor.kind == "partner" or actor.internal and not actor.full_view:
+        if (
+            actor.internal
+            and not actor.full_view
+            or actor.kind == "partner"
+            and partner_task_id is None
+        ):
             raise forbidden()
         conditions = [order_comments.c.order_id == order_id, order_comments.c.deleted_at.is_(None)]
         if actor.kind == "client":
+            if partner_task_id is not None:
+                raise forbidden()
             conditions.append(order_comments.c.audience == "client")
+        elif actor.kind == "partner":
+            conditions.extend(
+                [order_comments.c.audience == "partner", order_comments.c.partner_id == actor.id]
+            )
+        if partner_task_id is not None:
+            conditions.append(order_comments.c.partner_task_id == partner_task_id)
         if stage_id is not None:
             conditions.append(order_comments.c.stage_id == stage_id)
         async with self.engine.connect() as conn:
             await conn.execution_options(isolation_level="REPEATABLE READ")
             async with conn.begin():
                 await find(conn, actor, order_id)
+                if actor.kind == "partner" and not await task_grant(
+                    conn, actor, order_id, partner_task_id
+                ):
+                    raise not_found()
                 count = await conn.scalar(
                     select(func.count()).select_from(order_comments).where(*conditions)
                 )

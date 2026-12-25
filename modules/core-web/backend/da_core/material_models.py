@@ -104,6 +104,7 @@ document_links = Table(
         "category",
         "group_name",
         "partner_id",
+        "partner_task_id",
         unique=True,
         postgresql_nulls_not_distinct=True,
         postgresql_where=text("state IN ('pending','active')"),

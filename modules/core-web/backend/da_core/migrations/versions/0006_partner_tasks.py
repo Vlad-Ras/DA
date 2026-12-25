@@ -75,6 +75,28 @@ def upgrade() -> None:
             CREATE INDEX {name}_partner_task_idx ON da_core.{name}(partner_task_id,partner_id)
         """)
     op.execute("""
+        CREATE FUNCTION da_core.guard_partner_binding() RETURNS trigger
+        LANGUAGE plpgsql SET search_path = pg_catalog AS $$
+        BEGIN
+            IF OLD.partner_task_id IS NOT NULL
+                AND NEW.partner_task_id IS DISTINCT FROM OLD.partner_task_id
+            THEN RAISE EXCEPTION 'Partner task scope is immutable'; END IF;
+            RETURN NEW;
+        END; $$
+    """)
+    for name in ("document_links", "order_comments"):
+        op.execute(f"""
+            CREATE TRIGGER immutable_partner_binding BEFORE UPDATE ON da_core.{name}
+            FOR EACH ROW EXECUTE FUNCTION da_core.guard_partner_binding()
+        """)
+    op.execute("DROP INDEX da_core.document_active_unique")
+    op.execute("""
+        CREATE UNIQUE INDEX document_active_unique
+        ON da_core.document_links(order_id,stage_id,file_id,version_id,
+                                 category,group_name,partner_id,partner_task_id)
+        NULLS NOT DISTINCT WHERE state IN ('pending','active')
+    """)
+    op.execute("""
         ALTER TABLE da_core.document_links ADD CONSTRAINT document_task_version_identity
         UNIQUE(id,version_id,partner_task_id)
     """)
