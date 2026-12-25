@@ -1,0 +1,17 @@
+{
+  "name": "@da/ui",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.tsx",
+    "./styles": "./src/styles.css"
+  },
+  "peerDependencies": {
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "@fontsource/nunito": "^5.2.0",
+    "@fontsource/exo-2": "^5.2.0",
+    "lucide-react": "^0.468.0"
+  }
+}

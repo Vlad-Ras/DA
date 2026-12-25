@@ -7,9 +7,22 @@
     "dev": "vite --host 127.0.0.1",
     "build": "tsc --noEmit && vite build",
     "test": "vitest run",
-    "lint": "eslint src"
+    "lint": "eslint src && eslint --stdin --stdin-filename src/shared-ui.tsx < ../../../packages/ui/src/index.tsx",
+    "tokens": "node ../../../packages/ui/scripts/generate-tokens.mjs",
+    "predev": "npm run tokens",
+    "prebuild": "npm run tokens",
+    "pretest": "npm run tokens",
+    "prelint": "npm run tokens",
+    "postbuild": "node scripts/copy-licenses.mjs",
+    "format:check": "prettier --check src scripts vite.config.ts ../../../packages/ui/src/index.tsx ../../../packages/ui/src/styles.css ../../../packages/ui/scripts/generate-tokens.mjs",
+    "test:browser": "python scripts/browser-smoke.py"
   },
   "dependencies": {
+    "@da/ui": "file:../../../packages/ui",
+    "@fontsource/exo-2": "^5.2.0",
+    "@fontsource/nunito": "^5.2.0",
+    "lossless-json": "^4.3.4",
+    "lucide-react": "^0.468.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"
   },
@@ -17,7 +30,9 @@
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",
     "@vitejs/plugin-react": "^5.0.0",
+    "axe-core": "^4.14.1",
     "eslint": "^10.17.0",
+    "prettier": "^3.10.3",
     "typescript": "~5.9.0",
     "typescript-eslint": "^8.0.0",
     "vite": "^7.0.0",
