@@ -119,3 +119,28 @@ def test_m2_migration_compiles_postgresql_ddl() -> None:
     assert "jsonb_build_object" in ddl
     for table in metadata.sorted_tables:
         str(CreateTable(table).compile(dialect=postgresql.dialect()))
+
+
+def test_patch_does_not_replace_or_expose_hidden_characteristics() -> None:
+    from uuid import uuid4
+
+    from da_core.errors import ApiFailure
+    from da_core.orders_domain import Actor, FieldDefinition, merge_visible_definitions
+
+    actor = Actor(uuid4(), "employee", frozenset({"orders.internal.read"}))
+    first = FieldDefinition(name="Тираж", kind="integer")
+    hidden = FieldDefinition(name="Клиенту", kind="text", visible_to={"client"})
+    last = FieldDefinition(name="Бумага", kind="text")
+    replacement = last.model_copy(update={"name": "Материал"})
+    assert merge_visible_definitions(
+        actor, [first, hidden, last], [first, replacement], {}, frozenset({first.id, last.id})
+    ) == [first, hidden, replacement]
+    assert merge_visible_definitions(actor, [first, hidden, last], [], {}, frozenset()) == [hidden]
+    for incoming, values, ids in [
+        ([hidden], {}, frozenset({hidden.id})),
+        ([hidden], {}, frozenset()),
+        (None, {hidden.id: "write"}, frozenset()),
+    ]:
+        with pytest.raises(ApiFailure) as error:
+            merge_visible_definitions(actor, [first, hidden, last], incoming, values, ids)
+        assert error.value.status == 422 and hidden.name not in error.value.message

@@ -59,6 +59,7 @@ from da_core.orders_domain import (
     field_visible,
     filter_value,
     invalid,
+    merge_visible_definitions,
     validate_deadline,
     validate_values,
     visible_field_values,
@@ -863,13 +864,23 @@ class OrderService:
                 changes.get("deadline_date", previous.deadline_date),
             )
             if definitions is not None or values is not None or confirm_required:
-                if explicit_field_ids - {d.id for d in previous.definitions}:
-                    raise invalid("Неизвестное поле заказа")
-                selected = previous.definitions if definitions is None else definitions
+                selected = merge_visible_definitions(
+                    actor, previous.definitions, definitions, values, explicit_field_ids
+                )
                 retained: dict[UUID, object] = {
                     k: v for k, v in previous.values.items() if k in {d.id for d in selected}
                 }
                 retained.update(values or {})
+                hidden = [d for d in previous.definitions if not field_visible(actor, d)]
+                if hidden:
+                    try:
+                        validate_values(
+                            hidden,
+                            {d.id: retained[d.id] for d in hidden if d.id in retained},
+                            require_required=confirm_required,
+                        )
+                    except ApiFailure:
+                        raise invalid("Скрытые характеристики не готовы к подтверждению") from None
                 checked = validate_values(selected, retained, require_required=confirm_required)
                 await write_fields(conn, order_id, selected, checked)
             if replacing_parties:

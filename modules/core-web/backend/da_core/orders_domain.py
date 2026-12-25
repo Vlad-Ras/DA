@@ -206,6 +206,35 @@ def field_visible(actor: Actor, definition: FieldDefinition) -> bool:
     return actor.kind in definition.visible_to
 
 
+def merge_visible_definitions(
+    actor: Actor,
+    previous: Sequence[FieldDefinition],
+    incoming: Sequence[FieldDefinition] | None,
+    values: Mapping[UUID, object] | None,
+    explicit_ids: frozenset[UUID],
+) -> list[FieldDefinition]:
+    """A PATCH may replace visible fields only; hidden definitions retain their slots."""
+    visible_ids = {d.id for d in previous if field_visible(actor, d)}
+    hidden_ids = {d.id for d in previous} - visible_ids
+    if explicit_ids - visible_ids or hidden_ids & set(values or {}):
+        raise invalid("Неизвестное или недоступное поле заказа")
+    if incoming is None:
+        return list(previous)
+    if hidden_ids & {d.id for d in incoming}:
+        raise invalid("Неизвестное или недоступное поле заказа")
+    remaining = iter(incoming)
+    selected: list[FieldDefinition] = []
+    for definition in previous:
+        if definition.id in hidden_ids:
+            selected.append(definition)
+        else:
+            replacement = next(remaining, None)
+            if replacement is not None:
+                selected.append(replacement)
+    selected.extend(remaining)
+    return selected
+
+
 def visible_field_values(
     actor: Actor, definitions: Sequence[FieldDefinition], values: Mapping[UUID, Scalar]
 ) -> list[dict[str, Any]]:

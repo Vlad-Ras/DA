@@ -1197,3 +1197,70 @@ def test_outbox_retry_same_event_and_exact_receipt(local_db: dict[str, str]) -> 
             await engine.dispose()
 
     asyncio.run(scenario())
+
+
+def test_patch_preserves_invisible_characteristics(local_db: dict[str, str]) -> None:
+    from uuid import UUID
+    from zoneinfo import ZoneInfo
+
+    from da_core.db import runtime_engine
+    from da_core.errors import ApiFailure
+    from da_core.order_service import OrderService
+    from da_core.orders_domain import Actor, FieldDefinition, OrderDraft, OrderPatch
+
+    async def scenario() -> None:
+        engine = runtime_engine()
+        assert engine is not None
+        actor = Actor(
+            uuid4(), "employee", frozenset({"orders.read", "orders.internal.read", "orders.write"})
+        )
+        service = OrderService(engine, ZoneInfo("Europe/Moscow"))
+        visible = FieldDefinition(name="Видимое", kind="text")
+        hidden = FieldDefinition(name="Клиенту", kind="text", visible_to={"client"})
+        try:
+            created = await service.create(
+                actor,
+                uuid4().hex,
+                OrderDraft(title="Скрытые поля"),
+                uuid4(),
+                definitions=[visible, hidden],
+                values={visible.id: "old", hidden.id: "unchanged"},
+            )
+            oid = UUID(created.data["id"])
+            assert len(created.data["characteristics"]) == 1
+            changed = await service.patch(
+                actor,
+                oid,
+                uuid4().hex,
+                created.etag,
+                OrderPatch(),
+                uuid4(),
+                definitions=[visible],
+                values={visible.id: "new"},
+                explicit_field_ids=frozenset({visible.id}),
+            )
+            assert changed.data["characteristics"][0]["value"] == "new"
+            rows = await query(
+                local_db, "SELECT id,value FROM da_core.order_fields WHERE order_id=$1", oid
+            )
+            assert {r["id"]: json.loads(r["value"]) for r in rows} == {
+                visible.id: "new",
+                hidden.id: "unchanged",
+            }
+            with pytest.raises(ApiFailure) as denied:
+                await service.patch(
+                    actor,
+                    oid,
+                    uuid4().hex,
+                    changed.etag,
+                    OrderPatch(),
+                    uuid4(),
+                    definitions=[hidden],
+                    values={hidden.id: "oops"},
+                    explicit_field_ids=frozenset({hidden.id}),
+                )
+            assert denied.value.status == 422
+        finally:
+            await engine.dispose()
+
+    asyncio.run(scenario())
