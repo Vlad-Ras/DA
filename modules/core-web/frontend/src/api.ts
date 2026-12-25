@@ -51,6 +51,7 @@ export type Order = {
   createdAt?: string;
   updatedAt?: string;
 };
+export type ApprovalMode = "none" | "employee" | "client" | "both";
 export type Stage = {
   id: string;
   name: string;
@@ -59,6 +60,7 @@ export type Stage = {
   required: boolean;
   readiness: ("manual" | "materials" | "approvals")[];
   dependsOnPositions: number[];
+  approvalMode?: ApprovalMode | null;
 };
 export type StageState =
   "pending" | "ready" | "in_progress" | "completed" | "skipped";
