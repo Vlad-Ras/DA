@@ -28,6 +28,7 @@ from da_core.notification_worker import run_notifications
 from da_core.order_api import build_router
 from da_core.order_service import OrderService
 from da_core.production_api import build_production_router
+from da_core.rate_limit import RateLimitExceeded, RequestLimiter, is_public_a_path
 from da_core.workflows import WorkflowInput, create_workflow, get_workflow
 from da_core.workspace_api import build_workspace_router
 
@@ -40,10 +41,12 @@ def create_app(
     auth_transport: httpx.AsyncBaseTransport | None = None,
     storage_transport: httpx.AsyncBaseTransport | None = None,
     run_outbox_worker: bool = True,
+    rate_limiter: RequestLimiter | None = None,
 ) -> FastAPI:
     root = web_root if web_root is not None else Path("/da/web")
     engine = runtime_engine()
-    auth = AuthClient(auth_transport)
+    limiter = rate_limiter if rate_limiter is not None else RequestLimiter()
+    auth = AuthClient(auth_transport, limiter=limiter)
     storage = FileStorageClient(storage_transport)
     order_service = None
     if engine is not None:
@@ -88,7 +91,13 @@ def create_app(
     ) -> Response:
         request.state.request_id = str(uuid4())
         try:
-            response = await call_next(request)
+            retry_after = limiter.global_request() if is_public_a_path(request.url.path) else None
+            if retry_after is None:
+                response = await call_next(request)
+            else:
+                failure = RateLimitExceeded(retry_after)
+                response = error(request, failure.status, failure.code, failure.message)
+                response.headers["Retry-After"] = str(retry_after)
         except Exception:
             # Never include exception text (SQL parameters, tokens or user payload).
             log.error("Unhandled request error; requestId=%s", request.state.request_id)
@@ -106,7 +115,10 @@ def create_app(
 
     @app.exception_handler(ApiFailure)
     async def api_error(request: Request, exc: ApiFailure) -> JSONResponse:
-        return error(request, exc.status, exc.code, exc.message)
+        response = error(request, exc.status, exc.code, exc.message)
+        if isinstance(exc, RateLimitExceeded):
+            response.headers["Retry-After"] = str(exc.retry_after)
+        return response
 
     @app.exception_handler(RequestValidationError)
     async def validation_error(request: Request, _: RequestValidationError) -> JSONResponse:
