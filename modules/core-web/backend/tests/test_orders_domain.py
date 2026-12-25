@@ -137,6 +137,7 @@ def test_m2_migration_compiles_postgresql_ddl() -> None:
     assert notification_inbox in metadata.sorted_tables
     assert partner_tasks in metadata.sorted_tables
     assert "document_task_version_identity" in ddl
+    assert "CREATE TABLE da_core.partner_task_submissions" in ddl
     assert document_links in metadata.sorted_tables
     for table in metadata.sorted_tables:
         str(CreateTable(table).compile(dialect=postgresql.dialect()))

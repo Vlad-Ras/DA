@@ -15,6 +15,7 @@ def upgrade() -> None:
             stage_id uuid, partner_id uuid NOT NULL,
             title varchar(256) NOT NULL CHECK(length(btrim(title))>0),
             instructions varchar(10000) NOT NULL,
+            requires_material boolean NOT NULL DEFAULT true,
             state varchar(16) NOT NULL CHECK(state IN
                 ('assigned','accepted','declined','submitted','rework','completed','withdrawn')),
             deadline_at timestamptz, deadline_date date,
@@ -43,11 +44,21 @@ def upgrade() -> None:
         )
     """)
     op.execute("""
+        CREATE TABLE da_core.partner_task_submissions (
+            task_id uuid NOT NULL REFERENCES da_core.partner_tasks(id),
+            submission_revision bigint NOT NULL CHECK(submission_revision>=1),
+            actor_id uuid NOT NULL, text varchar(10000), created_at timestamptz NOT NULL,
+            PRIMARY KEY(task_id,submission_revision)
+        )
+    """)
+    op.execute("""
         CREATE TABLE da_core.partner_task_results (
             task_id uuid NOT NULL REFERENCES da_core.partner_tasks(id),
             submission_revision bigint NOT NULL CHECK(submission_revision>=1),
             link_id uuid NOT NULL, version_id uuid NOT NULL, created_at timestamptz NOT NULL,
             PRIMARY KEY(task_id,submission_revision,link_id),
+            FOREIGN KEY(task_id,submission_revision)
+                REFERENCES da_core.partner_task_submissions(task_id,submission_revision),
             FOREIGN KEY(link_id,version_id) REFERENCES da_core.document_links(id,version_id)
         )
     """)
@@ -71,7 +82,7 @@ def upgrade() -> None:
         ALTER TABLE da_core.partner_task_results ADD FOREIGN KEY(link_id,version_id,task_id)
         REFERENCES da_core.document_links(id,version_id,partner_task_id)
     """)
-    for table in ("partner_task_history", "partner_task_results"):
+    for table in ("partner_task_history", "partner_task_results", "partner_task_submissions"):
         op.execute(f"""
             CREATE TRIGGER immutable_{table} BEFORE UPDATE OR DELETE
             ON da_core.{table} FOR EACH ROW EXECUTE FUNCTION da_core.reject_history_change()

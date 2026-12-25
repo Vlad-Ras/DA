@@ -2,6 +2,7 @@
 
 from sqlalchemy import (
     BigInteger,
+    Boolean,
     CheckConstraint,
     Column,
     Date,
@@ -27,6 +28,7 @@ partner_tasks = Table(
     Column("partner_id", UUID(as_uuid=True), nullable=False),
     Column("title", String(256), nullable=False),
     Column("instructions", String(10000), nullable=False),
+    Column("requires_material", Boolean, nullable=False, server_default="true"),
     Column("state", String(16), nullable=False),
     Column("deadline_at", DateTime(timezone=True), nullable=True),
     Column("deadline_date", Date, nullable=True),
@@ -63,6 +65,16 @@ partner_task_history = Table(
     Column("correlation_id", UUID(as_uuid=True), nullable=False),
     UniqueConstraint("task_id", "revision", name="partner_task_history_revision"),
 )
+partner_task_submissions = Table(
+    "partner_task_submissions",
+    metadata,
+    Column("task_id", UUID(as_uuid=True), ForeignKey("da_core.partner_tasks.id"), primary_key=True),
+    Column("submission_revision", BigInteger, primary_key=True),
+    Column("actor_id", UUID(as_uuid=True), nullable=False),
+    Column("text", String(10000), nullable=True),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    CheckConstraint("submission_revision>=1"),
+)
 partner_task_results = Table(
     "partner_task_results",
     metadata,
@@ -77,6 +89,13 @@ partner_task_results = Table(
             "da_core.document_links.id",
             "da_core.document_links.version_id",
             "da_core.document_links.partner_task_id",
+        ],
+    ),
+    ForeignKeyConstraint(
+        ["task_id", "submission_revision"],
+        [
+            "da_core.partner_task_submissions.task_id",
+            "da_core.partner_task_submissions.submission_revision",
         ],
     ),
     CheckConstraint("submission_revision>=1", name="partner_task_submission_revision"),

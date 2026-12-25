@@ -4,7 +4,15 @@ from datetime import date
 from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StringConstraints, model_validator
+from pydantic import (
+    AwareDatetime,
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictBool,
+    StringConstraints,
+    model_validator,
+)
 
 from da_core.errors import ApiFailure, forbidden
 from da_core.orders_domain import Actor, invalid
@@ -26,6 +34,7 @@ class PartnerTaskDraft(BaseModel):
     stage_id: UUID | None = None
     title: Title
     instructions: Instructions = ""
+    requires_material: StrictBool = True
     deadline_at: AwareDatetime | None = None
     deadline_date: date | None = None
 

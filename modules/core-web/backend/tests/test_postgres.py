@@ -2289,3 +2289,166 @@ def test_m6_personal_preferences_recipient_dedup_and_current_scope(local_db) -> 
             await engine.dispose()
 
     asyncio.run(scenario())
+
+
+def test_m6_partner_task_results_rework_and_revocation(local_db) -> None:
+    from datetime import UTC, datetime
+    from unittest.mock import AsyncMock
+    from uuid import UUID
+    from zoneinfo import ZoneInfo
+
+    from sqlalchemy import func, select
+
+    from da_core.db import runtime_engine
+    from da_core.errors import ApiFailure
+    from da_core.order_service import OrderService
+    from da_core.orders_domain import Actor, OrderDraft, VerifiedParty
+    from da_core.partner_domain import PartnerTaskDraft
+    from da_core.partner_models import partner_task_submissions
+    from da_core.partner_service import PartnerTaskService
+
+    staff = Actor(
+        uuid4(),
+        "employee",
+        frozenset(
+            {
+                "orders.read",
+                "orders.internal.read",
+                "orders.write",
+                "orders.participants.manage",
+                "orders.partner_tasks.read",
+                "orders.partner_tasks.manage",
+            }
+        ),
+    )
+    perms = frozenset({"orders.read", "orders.partner_tasks.read", "orders.partner_tasks.execute"})
+    partner = Actor(uuid4(), "partner", perms)
+    outsider = Actor(uuid4(), "partner", perms)
+
+    async def scenario() -> None:
+        engine = runtime_engine()
+        assert engine is not None
+        storage = AsyncMock()
+        try:
+            orders = OrderService(engine, ZoneInfo("Europe/Moscow"))
+            tasks = PartnerTaskService(engine, lambda: datetime.now(UTC), storage)
+            created = await orders.create(
+                staff,
+                "m6-partner-order-001",
+                OrderDraft(title="M6 task"),
+                uuid4(),
+                verified_parties=[
+                    VerifiedParty(partner.id, "partner"),
+                    VerifiedParty(outsider.id, "partner"),
+                ],
+            )
+            oid = UUID(created.data["id"])
+            party = VerifiedParty(partner.id, "partner")
+            draft = PartnerTaskDraft(partner_id=partner.id, title="Работа", requires_material=False)
+            task = await tasks.create(staff, oid, draft, party, "m6-partner-create-01", uuid4())
+            assert (await tasks.list_tasks(partner, None, 1, 20))["totalItems"] == 1
+            assert (await tasks.list_tasks(outsider, None, 1, 20))["totalItems"] == 0
+            with pytest.raises(ApiFailure) as denied:
+                await tasks.get(outsider, oid, task.id)
+            assert denied.value.status == 404
+            accepted = await tasks.command(
+                partner, oid, task.id, "accept", "m6-partner-accept-01", task.tag, uuid4()
+            )
+            with pytest.raises(ApiFailure) as error:
+                await tasks.command(
+                    partner, oid, task.id, "submit", "m6-partner-empty-001", accepted.tag, uuid4()
+                )
+            assert error.value.status == 409
+            submitted = await tasks.command(
+                partner,
+                oid,
+                task.id,
+                "submit",
+                "m6-partner-submit-01",
+                accepted.tag,
+                uuid4(),
+                result_text="Первая сдача",
+            )
+            repeated = await tasks.command(
+                partner,
+                oid,
+                task.id,
+                "submit",
+                "m6-partner-submit-01",
+                accepted.tag,
+                uuid4(),
+                result_text="Первая сдача",
+            )
+            assert submitted == repeated
+            rework = await tasks.command(
+                staff,
+                oid,
+                task.id,
+                "review.rework",
+                "m6-partner-rework-01",
+                submitted.tag,
+                uuid4(),
+                reason="Нужно уточнить",
+            )
+            again = await tasks.command(
+                partner, oid, task.id, "accept", "m6-partner-accept-02", rework.tag, uuid4()
+            )
+            second = await tasks.command(
+                partner,
+                oid,
+                task.id,
+                "submit",
+                "m6-partner-submit-02",
+                again.tag,
+                uuid4(),
+                result_text="Вторая сдача",
+            )
+            async with engine.connect() as conn:
+                count = await conn.scalar(
+                    select(func.count())
+                    .select_from(partner_task_submissions)
+                    .where(partner_task_submissions.c.task_id == task.id)
+                )
+                assert count == 2
+            assert storage.lookup_pin.await_count == 0  # text-only result needs no B.
+            await tasks.command(
+                staff,
+                oid,
+                task.id,
+                "withdraw",
+                "m6-partner-withdraw-1",
+                second.tag,
+                uuid4(),
+                reason="Отзыв",
+            )
+            assert (await tasks.list_tasks(partner, None, 1, 20))["totalItems"] == 0
+            with pytest.raises(ApiFailure) as denied:
+                await tasks.get(partner, oid, task.id)
+            assert denied.value.status == 404
+            material = await tasks.create(
+                staff,
+                oid,
+                PartnerTaskDraft(partner_id=partner.id, title="Материал", requires_material=True),
+                party,
+                "m6-partner-material-1",
+                uuid4(),
+            )
+            started = await tasks.command(
+                partner, oid, material.id, "accept", "m6-partner-material-2", material.tag, uuid4()
+            )
+            with pytest.raises(ApiFailure) as error:
+                await tasks.command(
+                    partner,
+                    oid,
+                    material.id,
+                    "submit",
+                    "m6-partner-material-3",
+                    started.tag,
+                    uuid4(),
+                    result_text="Без файла",
+                )
+            assert error.value.status == 409
+        finally:
+            await engine.dispose()
+
+    asyncio.run(scenario())
