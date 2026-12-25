@@ -1667,6 +1667,64 @@ def test_patch_preserves_invisible_characteristics(local_db: dict[str, str]) -> 
     asyncio.run(scenario())
 
 
+def test_order_idempotency_replay_respects_current_field_visibility(local_db) -> None:
+    from uuid import UUID
+    from zoneinfo import ZoneInfo
+
+    from da_core.db import runtime_engine
+    from da_core.order_service import OrderService
+    from da_core.orders_domain import Actor, FieldDefinition, OrderDraft, OrderPatch
+
+    async def scenario() -> None:
+        engine = runtime_engine()
+        assert engine is not None
+        actor = Actor(
+            uuid4(), "employee", frozenset({"orders.read", "orders.internal.read", "orders.write"})
+        )
+        service = OrderService(engine, ZoneInfo("Europe/Moscow"))
+        field = FieldDefinition(name="Секрет после отзыва", kind="text")
+        retained = FieldDefinition(name="Открыто", kind="text")
+        draft = OrderDraft(title="Проверка повтора")
+        key = uuid4().hex
+        values = {field.id: "secret-old", retained.id: "public-old"}
+        try:
+            created = await service.create(
+                actor, key, draft, uuid4(), definitions=[field, retained], values=values
+            )
+            oid = UUID(created.data["id"])
+            patch_key = uuid4().hex
+            updated = await service.patch(
+                actor, oid, patch_key, created.etag, OrderPatch(title="Изменён"), uuid4()
+            )
+            changed_visibility = field.model_copy(update={"visible_to": {"client"}})
+            await service.patch(
+                actor,
+                oid,
+                uuid4().hex,
+                updated.etag,
+                OrderPatch(),
+                uuid4(),
+                definitions=[changed_visibility, retained],
+                explicit_field_ids=frozenset({field.id, retained.id}),
+            )
+            for replay in (
+                await service.create(
+                    actor, key, draft, uuid4(), definitions=[field, retained], values=values
+                ),
+                await service.patch(
+                    actor, oid, patch_key, created.etag, OrderPatch(title="Изменён"), uuid4()
+                ),
+            ):
+                assert "secret-old" not in repr(replay.data)
+                assert [v["definition"]["id"] for v in replay.data["characteristics"]] == [
+                    str(retained.id)
+                ]
+        finally:
+            await engine.dispose()
+
+    asyncio.run(scenario())
+
+
 def test_m5_discussion_visibility_history_and_draft_protection(local_db) -> None:
     from datetime import UTC, datetime
     from unittest.mock import AsyncMock
