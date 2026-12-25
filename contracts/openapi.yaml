@@ -1,0 +1,4431 @@
+openapi: 3.0.3
+info:
+  title: DA API
+  version: 0.1.0
+  description: 'Единый проект REST-контракта для согласования командой DA по ТЗ 1.0; язык и стек реализации
+    модулей свободны. A — заказы и web, B — файлы, D — идентификация и администрирование, C — desktop-клиент
+    потребляет те же API. Все идентификаторы UUID, даты ISO 8601 UTC (Z), размеры в байтах int64. Все
+    защищённые методы проверяют актуальную сессию, разрешение и объектную область доступа; запрет по умолчанию.
+    Чужой или скрытый объект равнозначен отсутствующему (404); списки, поиск, сортировка, счётчики и история
+    отфильтрованы до пагинации. Внешний пользователь не может изменять внутренний процесс; клиент видит
+    собственные заказы, партнёр — только назначенные. Обязательный Idempotency-Key связан с пользователем/службой,
+    методом, маршрутом и хэшем тела; хранится минимум 24 часа, повтор возвращает прежний результат после
+    повторной проверки доступа; иной payload — 422, запрос ещё выполняется — 409. Сильный ETag в ответах;
+    If-Match обязателен для конфликтующих записей: отсутствует — 428, не совпал — 412. До фиксации изменения
+    должна быть надёжно сохранена запись аудита либо событие для гарантированной доставки; дубликаты событий
+    не создают новых строк. Секреты и токены не включаются в ошибки, аудит и URL. Изменение контракта,
+    типов, моков и тестов согласуется командой. Для внешних обращений D подтверждает актуальную связь
+    через внутренний API A; при отказе связи доступ закрыт. Внутренние пользователи работают по явным
+    разрешениям roles, внешние ограничены kind и членством. Модуль A фильтрует коллекции по актуальным
+    связям, модуль B проверяет права на объект и его фактическую принадлежность заказу через D. Клиенту
+    и партнёру не могут быть выданы внутренние полномочия даже при ошибочном назначении роли. Для идемпотентных
+    запросов с секретами используется ключевой digest без сохранения открытого пароля.'
+servers:
+- url: /
+security:
+- bearerAuth: []
+paths:
+  /api/v1/orders:
+    get:
+      operationId: listOrders
+      tags:
+      - A
+      description: Контекст и totalItems ограничены доступными заказами; внешние пользователи не могут
+        фильтровать или сортировать по скрытым внутренним полям (403).
+      responses:
+        '200':
+          description: Успешно
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/OrderView'
+                  totalItems:
+                    type: integer
+                    format: int64
+                    minimum: 0
+                  page:
+                    type: integer
+                    format: int64
+                    minimum: 1
+                  pageSize:
+                    type: integer
+                    format: int64
+                    minimum: 1
+                    maximum: 100
+                required:
+                - data
+                - totalItems
+                - page
+                - pageSize
+                additionalProperties: false
+        '400':
+          $ref: '#/components/responses/Error400'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+        default:
+          $ref: '#/components/responses/ApiError'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '403':
+          $ref: '#/components/responses/Error403'
+      parameters:
+      - $ref: '#/components/parameters/Q'
+      - $ref: '#/components/parameters/AssigneeId'
+      - $ref: '#/components/parameters/ClientId'
+      - $ref: '#/components/parameters/Archived'
+      - $ref: '#/components/parameters/StageId'
+      - $ref: '#/components/parameters/SortBy'
+      - $ref: '#/components/parameters/SortOrder'
+      - $ref: '#/components/parameters/Page'
+      - $ref: '#/components/parameters/PageSize'
+      x-required-permission: orders.read
+    post:
+      operationId: createOrder
+      tags:
+      - A
+      description: Только внутренний пользователь. Уникальный номер заказа; копирование этапов шаблона
+        в одной транзакции.
+      responses:
+        '201':
+          description: Успешно
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Order'
+          headers:
+            Location:
+              schema:
+                type: string
+              description: Относительный URI созданного ресурса.
+            ETag:
+              description: Сильный ETag ресурса (кавычки входят в значение).
+              schema:
+                type: string
+        '400':
+          $ref: '#/components/responses/Error400'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+        default:
+          $ref: '#/components/responses/ApiError'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '422':
+          $ref: '#/components/responses/Error422'
+      parameters:
+      - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OrderInput'
+      x-required-permission: orders.write
+  /api/v1/orders/{id}:
+    get:
+      operationId: getOrder
+      tags:
+      - A
+      description: Пользователь получает ровно один из Order и ExternalOrder согласно kind и правам.
+      responses:
+        '200':
+          description: Успешно
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrderView'
+          headers:
+            ETag:
+              description: Сильный ETag ресурса (кавычки входят в значение).
+              schema:
+                type: string
+        '400':
+          $ref: '#/components/responses/Error400'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+        default:
+          $ref: '#/components/responses/ApiError'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+      parameters:
+      - $ref: '#/components/parameters/ResourceId'
+      x-required-permission: orders.read
+    patch:
+      operationId: updateOrder
+      tags:
+      - A
+      description: Только внутренний пользователь. PATCH изменяет перечисленные поля; null для очистки
+        deadline. Не заменяет этапы и историю; новый ETag.
+      responses:
+        '200':
+          description: Успешно
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Order'
+          headers:
+            ETag:
+              description: Сильный ETag ресурса (кавычки входят в значение).
+              schema:
+                type: string
+        '400':
+          $ref: '#/components/responses/Error400'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+        default:
+          $ref: '#/components/responses/ApiError'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '428':
+          $ref: '#/components/responses/Error428'
+      parameters:
+      - $ref: '#/components/parameters/ResourceId'
+      - $ref: '#/components/parameters/IfMatch'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OrderPatch'
+      x-required-permission: orders.write
+  /api/v1/orders/{id}/archive:
+    post:
+      operationId: archiveOrder
+      tags:
+      - A
+      description: Логическое архивирование, доступно внутреннему пользователю; сохраняет историю, материалы
+        и аудит.
+      responses:
+        '200':
+          description: Успешно
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Order'
+          headers:
+            ETag:
+              description: Сильный ETag ресурса (кавычки входят в значение).
+              schema:
+                type: string
+        '400':
+          $ref: '#/components/responses/Error400'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+        default:
+          $ref: '#/components/responses/ApiError'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '428':
+          $ref: '#/components/responses/Error428'
+      parameters:
+      - $ref: '#/components/parameters/ResourceId'
+      - $ref: '#/components/parameters/IdempotencyKey'
+      - $ref: '#/components/parameters/IfMatch'
+      x-required-permission: orders.archive
+  /api/v1/workflows:
+    get:
+      operationId: listWorkflow
+      tags:
+      - A
+      description: Только внутренние пользователи.
+      responses:
+        '200':
+          description: Успешно
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Workflow'
+                  totalItems:
+                    type: integer
+                    format: int64
+                    minimum: 0
+                  page:
+                    type: integer
+                    format: int64
+                    minimum: 1
+                  pageSize:
+                    type: integer
+                    format: int64
+                    minimum: 1
+                    maximum: 100
+                required:
+                - data
+                - totalItems
+                - page
+                - pageSize
+                additionalProperties: false
+        '400':
+          $ref: '#/components/responses/Error400'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+        default:
+          $ref: '#/components/responses/ApiError'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '403':
+          $ref: '#/components/responses/Error403'
+      parameters:
+      - $ref: '#/components/parameters/Page'
+      - $ref: '#/components/parameters/PageSize'
+      x-required-permission: workflows.read
+    post:
+      operationId: createWorkflow
+      tags:
+      - A
+      description: Только внутренний пользователь; новые этапы получают UUID, позиции уникальны.
+      responses:
+        '201':
+          description: Успешно
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Workflow'
+          headers:
+            Location:
+              schema:
+                type: string
+              description: Относительный URI созданного ресурса.
+            ETag:
+              description: Сильный ETag ресурса (кавычки входят в значение).
+              schema:
+                type: string
+        '400':
+          $ref: '#/components/responses/Error400'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+        default:
+          $ref: '#/components/responses/ApiError'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '422':
+          $ref: '#/components/responses/Error422'
+      parameters:
+      - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/WorkflowInput'
+      x-required-permission: workflows.write
+  /api/v1/workflows/{id}:
+    get:
+      operationId: getWorkflow
+      tags:
+      - A
+      description: Только внутренние пользователи.
+      responses:
+        '200':
+          description: Успешно
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Workflow'
+          headers:
+            ETag:
+              description: Сильный ETag ресурса (кавычки входят в значение).
+              schema:
+                type: string
+        '400':
+          $ref: '#/components/responses/Error400'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+        default:
+          $ref: '#/components/responses/ApiError'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+      parameters:
+      - $ref: '#/components/parameters/ResourceId'
+      x-required-permission: workflows.read
+    patch:
+      operationId: updateWorkflow
+      tags:
+      - A
+      description: Редактирование и упорядочивание шаблона; не изменяет ранее сохранённую историю и копии
+        этапов заказов.
+      responses:
+        '200':
+          description: Успешно
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Workflow'
+          headers:
+            ETag:
+              description: Сильный ETag ресурса (кавычки входят в значение).
+              schema:
+                type: string
+        '400':
+          $ref: '#/components/responses/Error400'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+        default:
+          $ref: '#/components/responses/ApiError'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '428':
+          $ref: '#/components/responses/Error428'
+      parameters:
+      - $ref: '#/components/parameters/ResourceId'
+      - $ref: '#/components/parameters/IfMatch'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/WorkflowPatch'
+      x-required-permission: workflows.write
+  /api/v1/workflows/{id}/archive:
+    post:
+      operationId: archiveWorkflow
+      tags:
+      - A
+      description: Архивирование шаблона не удаляет этапы и историю существующих заказов.
+      responses:
+        '200':
+          description: Успешно
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Workflow'
+          headers:
+            ETag:
+              description: Сильный ETag ресурса (кавычки входят в значение).
+              schema:
+                type: string
+        '400':
+          $ref: '#/components/responses/Error400'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+        default:
+          $ref: '#/components/responses/ApiError'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '428':
+          $ref: '#/components/responses/Error428'
+      parameters:
+      - $ref: '#/components/parameters/ResourceId'
+      - $ref: '#/components/parameters/IdempotencyKey'
+      - $ref: '#/components/parameters/IfMatch'
+      x-required-permission: workflows.write
+  /api/v1/orders/{id}/comments:
+    get:
+      operationId: listOrderComment
+      tags:
+      - A
+      description: Внешним пользователям — только external. internal требует orders.internal.read.
+      responses:
+        '200':
+          description: Успешно
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Comment'
+                  totalItems:
+                    type: integer
+                    format: int64
+                    minimum: 0
+                  page:
+                    type: integer
+                    format: int64
+                    minimum: 1
+                  pageSize:
+                    type: integer
+                    format: int64
+                    minimum: 1
+                    maximum: 100
+                required:
+                - data
+                - totalItems
+                - page
+                - pageSize
+                additionalProperties: false
+        '400':
+          $ref: '#/components/responses/Error400'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+        default:
+          $ref: '#/components/responses/ApiError'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+      parameters:
+      - $ref: '#/components/parameters/ResourceId'
+      - $ref: '#/components/parameters/Page'
+      - $ref: '#/components/parameters/PageSize'
+      x-required-permission: comments.read
+    post:
+      operationId: createComment
+      tags:
+      - A
+      description: Внешние пользователи — только external; internal требует orders.internal.read.
+      responses:
+        '201':
+          description: Успешно
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Comment'
+          headers: {}
+        '400':
+          $ref: '#/components/responses/Error400'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+        default:
+          $ref: '#/components/responses/ApiError'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '422':
+          $ref: '#/components/responses/Error422'
+      parameters:
+      - $ref: '#/components/parameters/ResourceId'
+      - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CommentInput'
+      x-required-permission: comments.write
+  /api/v1/orders/{id}/history:
+    get:
+      operationId: listOrderHistory
+      tags:
+      - A
+      description: Только внутренние пользователи с правом orders.internal.read; внешним доступен externalStatus
+        карточки заказа.
+      responses:
+        '200':
+          description: Успешно
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/History'
+                  totalItems:
+                    type: integer
+                    format: int64
+                    minimum: 0
+                  page:
+                    type: integer
+                    format: int64
+                    minimum: 1
+                  pageSize:
+                    type: integer
+                    format: int64
+                    minimum: 1
+                    maximum: 100
+                required:
+                - data
+                - totalItems
+                - page
+                - pageSize
+                additionalProperties: false
+        '400':
+          $ref: '#/components/responses/Error400'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+        default:
+          $ref: '#/components/responses/ApiError'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+      parameters:
+      - $ref: '#/components/parameters/ResourceId'
+      - $ref: '#/components/parameters/Page'
+      - $ref: '#/components/parameters/PageSize'
+      x-required-permission: orders.history.read
+  /api/v1/orders/{id}/participants:
+    get:
+      operationId: listOrderParticipant
+      tags:
+      - A
+      description: Только внутренние пользователи; данные участников не выдаются внешним.
+      responses:
+        '200':
+          description: Успешно
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Participant'
+                  totalItems:
+                    type: integer
+                    format: int64
+                    minimum: 0
+                  page:
+                    type: integer
+                    format: int64
+                    minimum: 1
+                  pageSize:
+                    type: integer
+                    format: int64
+                    minimum: 1
+                    maximum: 100
+                required:
+                - data
+                - totalItems
+                - page
+                - pageSize
+                additionalProperties: false
+          headers:
+            ETag:
+              description: Сильный ETag ресурса (кавычки входят в значение).
+              schema:
+                type: string
+        '400':
+          $ref: '#/components/responses/Error400'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+        default:
+          $ref: '#/components/responses/ApiError'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+      parameters:
+      - $ref: '#/components/parameters/ResourceId'
+      - $ref: '#/components/parameters/Page'
+      - $ref: '#/components/parameters/PageSize'
+      x-required-permission: orders.participants.manage
+    put:
+      operationId: replaceParticipants
+      tags:
+      - A
+      description: Атомарная замена связей заказа. kind должен совпадать с типом аккаунта. Изменение прав
+        отражается немедленно.
+      responses:
+        '200':
+          description: Успешно
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Participant'
+          headers:
+            ETag:
+              description: Сильный ETag ресурса (кавычки входят в значение).
+              schema:
+                type: string
+        '400':
+          $ref: '#/components/responses/Error400'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+        default:
+          $ref: '#/components/responses/ApiError'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '428':
+          $ref: '#/components/responses/Error428'
+      parameters:
+      - $ref: '#/components/parameters/ResourceId'
+      - $ref: '#/components/parameters/IfMatch'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: array
+              items:
+                $ref: '#/components/schemas/Participant'
+              uniqueItems: true
+      x-required-permission: orders.participants.manage
+  /api/v1/orders/{id}/stages:
+    get:
+      operationId: listOrderStage
+      tags:
+      - A
+      description: Только внутренние пользователи; внешним возвращается externalStatus заказа.
+      responses:
+        '200':
+          description: Успешно
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Stage'
+                  totalItems:
+                    type: integer
+                    format: int64
+                    minimum: 0
+                  page:
+                    type: integer
+                    format: int64
+                    minimum: 1
+                  pageSize:
+                    type: integer
+                    format: int64
+                    minimum: 1
+                    maximum: 100
+                required:
+                - data
+                - totalItems
+                - page
+                - pageSize
+                additionalProperties: false
+          headers:
+            ETag:
+              description: Сильный ETag ресурса (кавычки входят в значение).
+              schema:
+                type: string
+        '400':
+          $ref: '#/components/responses/Error400'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+        default:
+          $ref: '#/components/responses/ApiError'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+      parameters:
+      - $ref: '#/components/parameters/ResourceId'
+      - $ref: '#/components/parameters/Page'
+      - $ref: '#/components/parameters/PageSize'
+      x-required-permission: orders.internal.read
+    put:
+      operationId: replaceStages
+      tags:
+      - A
+      description: Только внутренний пользователь. Атомарная замена этапов; ссылки на исторические этапы
+        сохраняются. Нельзя исключить текущий этап без отдельного перехода.
+      responses:
+        '200':
+          description: Успешно
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Stage'
+          headers:
+            ETag:
+              description: Сильный ETag ресурса (кавычки входят в значение).
+              schema:
+                type: string
+        '400':
+          $ref: '#/components/responses/Error400'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+        default:
+          $ref: '#/components/responses/ApiError'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '428':
+          $ref: '#/components/responses/Error428'
+      parameters:
+      - $ref: '#/components/parameters/ResourceId'
+      - $ref: '#/components/parameters/IfMatch'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: array
+              items:
+                $ref: '#/components/schemas/StageInput'
+              minItems: 1
+      x-required-permission: orders.stages.manage
+  /api/v1/orders/{id}/stage:
+    post:
+      operationId: changeStage
+      tags:
+      - A
+      description: Только внутренний пользователь. Проверка принадлежности этапа заказу, изменение текущего
+        этапа и запись истории атомарно.
+      responses:
+        '200':
+          description: Успешно
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Order'
+          headers:
+            ETag:
+              description: Сильный ETag ресурса (кавычки входят в значение).
+              schema:
+                type: string
+        '400':
+          $ref: '#/components/responses/Error400'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+        default:
+          $ref: '#/components/responses/ApiError'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '428':
+          $ref: '#/components/responses/Error428'
+      parameters:
+      - $ref: '#/components/parameters/ResourceId'
+      - $ref: '#/components/parameters/IdempotencyKey'
+      - $ref: '#/components/parameters/IfMatch'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                stageId:
+                  type: string
+                  format: uuid
+              required:
+              - stageId
+      x-required-permission: orders.stages.manage
+  /api/v1/uploads:
+    post:
+      operationId: createUpload
+      tags:
+      - B
+      description: Проверить право на заказ/существующий файл, видимость, размер, свободное место и резерв
+        квоты. Внешний пользователь не создаёт непривязанные материалы. Вернуть upload id и maxChunkSize.
+      responses:
+        '201':
+          description: Успешно
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Upload'
+          headers:
+            Location:
+              schema:
+                type: string
+              description: Относительный URI созданного ресурса.
+            Upload-Offset:
+              schema:
+                type: integer
+                format: int64
+                minimum: 0
+                maximum: 5000000000
+              description: Подтверждённое число байтов.
+        '400':
+          $ref: '#/components/responses/Error400'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+        default:
+          $ref: '#/components/responses/ApiError'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '413':
+          $ref: '#/components/responses/Error413'
+        '507':
+          $ref: '#/components/responses/Error507'
+      parameters:
+      - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UploadInput'
+      x-required-permission: files.upload
+  /api/v1/uploads/{id}:
+    get:
+      operationId: getUpload
+      tags:
+      - B
+      description: Только владелец сессии и уполномоченная служба; после обрыва запросить подтверждённый
+        offset.
+      responses:
+        '200':
+          description: Успешно
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Upload'
+          headers:
+            ETag:
+              schema:
+                type: string
+                description: Сильный ETag ресурса (кавычки входят в значение).
+              description: Версия ресурса для If-Match
+            Upload-Offset:
+              schema:
+                type: integer
+                format: int64
+                minimum: 0
+                maximum: 5000000000
+              description: Подтверждённое число байтов.
+        '400':
+          $ref: '#/components/responses/Error400'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+        default:
+          $ref: '#/components/responses/ApiError'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+      parameters:
+      - $ref: '#/components/parameters/ResourceId'
+      x-required-permission: files.upload
+    patch:
+      operationId: appendUpload
+      tags:
+      - B
+      description: Потоковый непустой блок не более maxChunkSize (8 МиБ). Запись по точному Upload-Offset
+        атомарна по сессии; неверное смещение — 409 с текущим Upload-Offset. При разрыве клиент получает
+        offset через GET. Не превышать size, проверять квоту; незавершённое не видно.
+      responses:
+        '200':
+          description: Успешно
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Upload'
+          headers:
+            Upload-Offset:
+              schema:
+                type: integer
+                format: int64
+                minimum: 0
+                maximum: 5000000000
+              description: Подтверждённое число байтов.
+        '400':
+          $ref: '#/components/responses/Error400'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+        default:
+          $ref: '#/components/responses/ApiError'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          description: 'Конфликт: неверное смещение или состояние сессии.'
+          content:
+            application/json:
+              schema:
+                oneOf:
+                - $ref: '#/components/schemas/UploadOffsetConflict'
+                - $ref: '#/components/schemas/Error'
+          headers:
+            Upload-Offset:
+              schema:
+                type: integer
+                format: int64
+                minimum: 0
+                maximum: 5000000000
+              description: Подтверждённое смещение, если сессия существует.
+        '422':
+          $ref: '#/components/responses/Error422'
+        '413':
+          $ref: '#/components/responses/Error413'
+        '507':
+          $ref: '#/components/responses/Error507'
+      parameters:
+      - $ref: '#/components/parameters/ResourceId'
+      - $ref: '#/components/parameters/UploadOffset'
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
+        description: Непустой двоичный блок не более maxChunkSize, до 8 МиБ; передавать потоком.
+      x-required-permission: files.upload
+    delete:
+      operationId: cancelUpload
+      tags:
+      - B
+      description: Отмена незавершённой сессии освобождает временный файл и резерв; повторная отмена безопасна
+        и возвращает 204, если сессия уже отменена. Complete не отменять (409).
+      responses:
+        '204':
+          description: Успешно
+        '400':
+          $ref: '#/components/responses/Error400'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+        default:
+          $ref: '#/components/responses/ApiError'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '422':
+          $ref: '#/components/responses/Error422'
+      parameters:
+      - $ref: '#/components/parameters/ResourceId'
+      x-required-permission: files.upload
+  /api/v1/uploads/{id}/complete:
+    post:
+      operationId: completeUpload
+      tags:
+      - B
+      description: Проверить размер и SHA-256 перед созданием новой версии; несоответствие — 422, не публиковать
+        повреждённое. Повторная completion не создаёт вторую версию. Если orderId отсутствует, создать
+        входящий материал. Метаданные версии и право доступа сохраняются атомарно.
+      responses:
+        '200':
+          description: Успешно
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Upload'
+          headers:
+            Upload-Offset:
+              schema:
+                type: integer
+                format: int64
+                minimum: 0
+                maximum: 5000000000
+              description: Подтверждённое число байтов.
+        '400':
+          $ref: '#/components/responses/Error400'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+        default:
+          $ref: '#/components/responses/ApiError'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '507':
+          $ref: '#/components/responses/Error507'
+      parameters:
+      - $ref: '#/components/parameters/ResourceId'
+      - $ref: '#/components/parameters/IdempotencyKey'
+      x-required-permission: files.upload
+  /api/v1/files:
+    get:
+      operationId: listFiles
+      tags:
+      - B
+      description: Фильтр по orderId и правам; без orderId выборка только разрешённых файлов. deleted=true
+        требует files.manage; внешним лишь external версии.
+      responses:
+        '200':
+          description: Успешно
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/File'
+                  totalItems:
+                    type: integer
+                    format: int64
+                    minimum: 0
+                  page:
+                    type: integer
+                    format: int64
+                    minimum: 1
+                  pageSize:
+                    type: integer
+                    format: int64
+                    minimum: 1
+                    maximum: 100
+                required:
+                - data
+                - totalItems
+                - page
+                - pageSize
+                additionalProperties: false
+        '400':
+          $ref: '#/components/responses/Error400'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+        default:
+          $ref: '#/components/responses/ApiError'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '403':
+          $ref: '#/components/responses/Error403'
+      parameters:
+      - $ref: '#/components/parameters/OrderId'
+      - $ref: '#/components/parameters/Deleted'
+      - $ref: '#/components/parameters/Page'
+      - $ref: '#/components/parameters/PageSize'
+      x-required-permission: files.read
+  /api/v1/files/{id}:
+    get:
+      operationId: getFile
+      tags:
+      - B
+      description: Внешнему пользователю только видимые завершённые версии; скрытые файлы не раскрываются.
+      responses:
+        '200':
+          description: Успешно
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/File'
+          headers:
+            ETag:
+              description: Сильный ETag ресурса (кавычки входят в значение).
+              schema:
+                type: string
+        '400':
+          $ref: '#/components/responses/Error400'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+        default:
+          $ref: '#/components/responses/ApiError'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+      parameters:
+      - $ref: '#/components/parameters/ResourceId'
+      x-required-permission: files.read
+    delete:
+      operationId: deleteFile
+      tags:
+      - B
+      description: Только внутренний пользователь; логическое удаление, содержимое и версии сохранены.
+      responses:
+        '204':
+          description: Успешно
+        '400':
+          $ref: '#/components/responses/Error400'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+        default:
+          $ref: '#/components/responses/ApiError'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '428':
+          $ref: '#/components/responses/Error428'
+      parameters:
+      - $ref: '#/components/parameters/ResourceId'
+      - $ref: '#/components/parameters/IfMatch'
+      x-required-permission: files.manage
+  /api/v1/files/{id}/versions:
+    get:
+      operationId: listVersions
+      tags:
+      - B
+      description: История доступных завершённых версий. Внешний пользователь видит только external версии,
+        включая предыдущие разрешённые.
+      responses:
+        '200':
+          description: Успешно
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Version'
+                  totalItems:
+                    type: integer
+                    format: int64
+                    minimum: 0
+                  page:
+                    type: integer
+                    format: int64
+                    minimum: 1
+                  pageSize:
+                    type: integer
+                    format: int64
+                    minimum: 1
+                    maximum: 100
+                required:
+                - data
+                - totalItems
+                - page
+                - pageSize
+                additionalProperties: false
+        '400':
+          $ref: '#/components/responses/Error400'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+        default:
+          $ref: '#/components/responses/ApiError'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+      parameters:
+      - $ref: '#/components/parameters/ResourceId'
+      - $ref: '#/components/parameters/Page'
+      - $ref: '#/components/parameters/PageSize'
+      x-required-permission: files.read
+  /api/v1/files/{id}/versions/{versionId}/download:
+    get:
+      operationId: downloadVersion
+      tags:
+      - B
+      description: Проверять доступ к конкретной версии и её файлу. Потоковая выдача; поддерживается Range
+        одного диапазона, 206 с Content-Range, 416 для неверного диапазона. If-Range позволяет безопасно
+        продолжить скачивание; ETag соответствует неизменяемой версии.
+      responses:
+        '200':
+          description: Успешно
+          headers:
+            ETag:
+              description: Сильный ETag ресурса (кавычки входят в значение).
+              schema:
+                type: string
+            Accept-Ranges:
+              schema:
+                type: string
+                enum:
+                - bytes
+            Content-Length:
+              schema:
+                type: integer
+                format: int64
+                minimum: 0
+                maximum: 5000000000
+            Content-Disposition:
+              schema:
+                type: string
+              description: attachment; безопасное кодирование имени файла.
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        '206':
+          description: Частичный ответ
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+          headers:
+            Content-Range:
+              schema:
+                type: string
+                description: Диапазон возвращённых байтов.
+            ETag:
+              description: Сильный ETag ресурса (кавычки входят в значение).
+              schema:
+                type: string
+            Accept-Ranges:
+              schema:
+                type: string
+                enum:
+                - bytes
+            Content-Length:
+              schema:
+                type: integer
+                format: int64
+                minimum: 0
+                maximum: 5000000000
+            Content-Disposition:
+              schema:
+                type: string
+              description: attachment; безопасное кодирование имени файла.
+        '400':
+          $ref: '#/components/responses/Error400'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+        default:
+          $ref: '#/components/responses/ApiError'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '416':
+          $ref: '#/components/responses/Error416'
+      parameters:
+      - $ref: '#/components/parameters/ResourceId'
+      - $ref: '#/components/parameters/VersionId'
+      - $ref: '#/components/parameters/Range'
+      - $ref: '#/components/parameters/IfRange'
+      x-required-permission: files.read
+  /api/v1/files/{id}/restore:
+    post:
+      operationId: restoreFile
+      tags:
+      - B
+      description: Только внутренний пользователь; отменяет логическое удаление без утраты версий.
+      responses:
+        '200':
+          description: Успешно
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/File'
+          headers:
+            ETag:
+              description: Сильный ETag ресурса (кавычки входят в значение).
+              schema:
+                type: string
+        '400':
+          $ref: '#/components/responses/Error400'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+        default:
+          $ref: '#/components/responses/ApiError'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '428':
+          $ref: '#/components/responses/Error428'
+      parameters:
+      - $ref: '#/components/parameters/ResourceId'
+      - $ref: '#/components/parameters/IdempotencyKey'
+      - $ref: '#/components/parameters/IfMatch'
+      x-required-permission: files.manage
+  /api/v1/intake:
+    get:
+      operationId: listIntake
+      tags:
+      - B
+      description: Только внутренние пользователи. Входящие материалы без заказа доступны только по разрешению.
+      responses:
+        '200':
+          description: Успешно
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Intake'
+                  totalItems:
+                    type: integer
+                    format: int64
+                    minimum: 0
+                  page:
+                    type: integer
+                    format: int64
+                    minimum: 1
+                  pageSize:
+                    type: integer
+                    format: int64
+                    minimum: 1
+                    maximum: 100
+                required:
+                - data
+                - totalItems
+                - page
+                - pageSize
+                additionalProperties: false
+        '400':
+          $ref: '#/components/responses/Error400'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+        default:
+          $ref: '#/components/responses/ApiError'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '403':
+          $ref: '#/components/responses/Error403'
+      parameters:
+      - $ref: '#/components/parameters/Page'
+      - $ref: '#/components/parameters/PageSize'
+      - $ref: '#/components/parameters/Assigned'
+      - $ref: '#/components/parameters/OrderId'
+      x-required-permission: intake.read
+  /api/v1/intake/{id}/assignment:
+    put:
+      operationId: assignIntake
+      tags:
+      - B
+      description: Только внутренний пользователь. Проверка разрешений на материал и целевой заказ; привязка
+        атомарна, повтор не создаёт файл.
+      responses:
+        '200':
+          description: Успешно
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Intake'
+          headers:
+            ETag:
+              description: Сильный ETag ресурса (кавычки входят в значение).
+              schema:
+                type: string
+        '400':
+          $ref: '#/components/responses/Error400'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+        default:
+          $ref: '#/components/responses/ApiError'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '428':
+          $ref: '#/components/responses/Error428'
+      parameters:
+      - $ref: '#/components/parameters/ResourceId'
+      - $ref: '#/components/parameters/IfMatch'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                orderId:
+                  type: string
+                  format: uuid
+              required:
+              - orderId
+      x-required-permission: intake.manage
+  /api/v1/auth/login:
+    post:
+      operationId: login
+      tags:
+      - D
+      description: Публичный вход; проверка хэша пароля, ограничение попыток (429), одинаковый 401 для
+        неверных данных и отсутствующего/отключённого аккаунта. Ответ без кэширования.
+      responses:
+        '200':
+          description: Успешно
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Session'
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                enum:
+                - no-store
+        '400':
+          $ref: '#/components/responses/Error400'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+        default:
+          $ref: '#/components/responses/ApiError'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '429':
+          $ref: '#/components/responses/Error429'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Login'
+      security: []
+  /api/v1/auth/logout:
+    post:
+      operationId: logout
+      tags:
+      - D
+      description: Отзывает текущую сессию немедленно; отдельный вход не требуется.
+      responses:
+        '204':
+          description: Успешно
+        '400':
+          $ref: '#/components/responses/Error400'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+        default:
+          $ref: '#/components/responses/ApiError'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '429':
+          $ref: '#/components/responses/Error429'
+  /api/v1/auth/me:
+    get:
+      operationId: currentUser
+      tags:
+      - D
+      description: Информация о текущем пользователе и действующих разрешениях.
+      responses:
+        '200':
+          description: Успешно
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CurrentUser'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+        default:
+          $ref: '#/components/responses/ApiError'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '429':
+          $ref: '#/components/responses/Error429'
+  /api/v1/users:
+    get:
+      operationId: listUser
+      tags:
+      - D
+      description: Только администратор с разрешением; пароли никогда не возвращаются.
+      responses:
+        '200':
+          description: Успешно
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/User'
+                  totalItems:
+                    type: integer
+                    format: int64
+                    minimum: 0
+                  page:
+                    type: integer
+                    format: int64
+                    minimum: 1
+                  pageSize:
+                    type: integer
+                    format: int64
+                    minimum: 1
+                    maximum: 100
+                required:
+                - data
+                - totalItems
+                - page
+                - pageSize
+                additionalProperties: false
+        '400':
+          $ref: '#/components/responses/Error400'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+        default:
+          $ref: '#/components/responses/ApiError'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '403':
+          $ref: '#/components/responses/Error403'
+      parameters:
+      - $ref: '#/components/parameters/Page'
+      - $ref: '#/components/parameters/PageSize'
+      x-required-permission: users.read
+    post:
+      operationId: createUser
+      tags:
+      - D
+      description: Только администратор. Уникальный login, проверка kind и назначения ролей.
+      responses:
+        '201':
+          description: Успешно
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/User'
+          headers:
+            Location:
+              schema:
+                type: string
+              description: Относительный URI созданного ресурса.
+            ETag:
+              description: Сильный ETag ресурса (кавычки входят в значение).
+              schema:
+                type: string
+        '400':
+          $ref: '#/components/responses/Error400'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+        default:
+          $ref: '#/components/responses/ApiError'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '422':
+          $ref: '#/components/responses/Error422'
+      parameters:
+      - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UserInput'
+      x-required-permission: users.manage
+  /api/v1/users/{id}:
+    get:
+      operationId: getUser
+      tags:
+      - D
+      description: Только администратор с разрешением.
+      responses:
+        '200':
+          description: Успешно
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/User'
+          headers:
+            ETag:
+              description: Сильный ETag ресурса (кавычки входят в значение).
+              schema:
+                type: string
+        '400':
+          $ref: '#/components/responses/Error400'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+        default:
+          $ref: '#/components/responses/ApiError'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+      parameters:
+      - $ref: '#/components/parameters/ResourceId'
+      x-required-permission: users.read
+    patch:
+      operationId: updateUser
+      tags:
+      - D
+      description: Только администратор. Отключение аккаунта или изменение пароля отзывает его сессии
+        немедленно; изменения ролей учитываются на следующей операции без задержки.
+      responses:
+        '200':
+          description: Успешно
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/User'
+          headers:
+            ETag:
+              description: Сильный ETag ресурса (кавычки входят в значение).
+              schema:
+                type: string
+        '400':
+          $ref: '#/components/responses/Error400'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+        default:
+          $ref: '#/components/responses/ApiError'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '428':
+          $ref: '#/components/responses/Error428'
+      parameters:
+      - $ref: '#/components/parameters/ResourceId'
+      - $ref: '#/components/parameters/IfMatch'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UserPatch'
+      x-required-permission: users.manage
+  /api/v1/roles:
+    get:
+      operationId: listRole
+      tags:
+      - D
+      description: Только администратор с разрешением.
+      responses:
+        '200':
+          description: Успешно
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Role'
+                  totalItems:
+                    type: integer
+                    format: int64
+                    minimum: 0
+                  page:
+                    type: integer
+                    format: int64
+                    minimum: 1
+                  pageSize:
+                    type: integer
+                    format: int64
+                    minimum: 1
+                    maximum: 100
+                required:
+                - data
+                - totalItems
+                - page
+                - pageSize
+                additionalProperties: false
+        '400':
+          $ref: '#/components/responses/Error400'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+        default:
+          $ref: '#/components/responses/ApiError'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '403':
+          $ref: '#/components/responses/Error403'
+      parameters:
+      - $ref: '#/components/parameters/Page'
+      - $ref: '#/components/parameters/PageSize'
+      x-required-permission: roles.read
+    post:
+      operationId: createRole
+      tags:
+      - D
+      description: Только администратор; выдача набора известных разрешений, не допускается превышение
+        предельной области kind.
+      responses:
+        '201':
+          description: Успешно
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Role'
+          headers:
+            Location:
+              schema:
+                type: string
+              description: Относительный URI созданного ресурса.
+            ETag:
+              description: Сильный ETag ресурса (кавычки входят в значение).
+              schema:
+                type: string
+        '400':
+          $ref: '#/components/responses/Error400'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+        default:
+          $ref: '#/components/responses/ApiError'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '422':
+          $ref: '#/components/responses/Error422'
+      parameters:
+      - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RoleInput'
+      x-required-permission: roles.manage
+  /api/v1/roles/{id}:
+    get:
+      operationId: getRole
+      tags:
+      - D
+      description: Только администратор с разрешением.
+      responses:
+        '200':
+          description: Успешно
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Role'
+          headers:
+            ETag:
+              description: Сильный ETag ресурса (кавычки входят в значение).
+              schema:
+                type: string
+        '400':
+          $ref: '#/components/responses/Error400'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+        default:
+          $ref: '#/components/responses/ApiError'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+      parameters:
+      - $ref: '#/components/parameters/ResourceId'
+      x-required-permission: roles.read
+    patch:
+      operationId: updateRole
+      tags:
+      - D
+      description: Только администратор. Изменение полномочий вступает в силу на следующей операции; аудит
+        обязателен.
+      responses:
+        '200':
+          description: Успешно
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Role'
+          headers:
+            ETag:
+              description: Сильный ETag ресурса (кавычки входят в значение).
+              schema:
+                type: string
+        '400':
+          $ref: '#/components/responses/Error400'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+        default:
+          $ref: '#/components/responses/ApiError'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '428':
+          $ref: '#/components/responses/Error428'
+      parameters:
+      - $ref: '#/components/parameters/ResourceId'
+      - $ref: '#/components/parameters/IfMatch'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RolePatch'
+      x-required-permission: roles.manage
+  /api/v1/permissions:
+    get:
+      operationId: listPermissions
+      tags:
+      - D
+      description: Каталог стабильных кодов PermissionCode для редактора ролей.
+      responses:
+        '200':
+          description: Успешно
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/PermissionCode'
+                  totalItems:
+                    type: integer
+                    format: int64
+                    minimum: 0
+                  page:
+                    type: integer
+                    format: int64
+                    minimum: 1
+                  pageSize:
+                    type: integer
+                    format: int64
+                    minimum: 1
+                    maximum: 100
+                required:
+                - data
+                - totalItems
+                - page
+                - pageSize
+                additionalProperties: false
+        '400':
+          $ref: '#/components/responses/Error400'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+        default:
+          $ref: '#/components/responses/ApiError'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '403':
+          $ref: '#/components/responses/Error403'
+      parameters:
+      - $ref: '#/components/parameters/Page'
+      - $ref: '#/components/parameters/PageSize'
+      x-required-permission: roles.read
+  /api/v1/audit:
+    get:
+      operationId: listAudit
+      tags:
+      - D
+      description: Только уполномоченный администратор; фильтры actorId, objectId, action, интервал UTC.
+        Журнал неизменяем.
+      responses:
+        '200':
+          description: Успешно
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Audit'
+                  totalItems:
+                    type: integer
+                    format: int64
+                    minimum: 0
+                  page:
+                    type: integer
+                    format: int64
+                    minimum: 1
+                  pageSize:
+                    type: integer
+                    format: int64
+                    minimum: 1
+                    maximum: 100
+                required:
+                - data
+                - totalItems
+                - page
+                - pageSize
+                additionalProperties: false
+        '400':
+          $ref: '#/components/responses/Error400'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+        default:
+          $ref: '#/components/responses/ApiError'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '403':
+          $ref: '#/components/responses/Error403'
+      parameters:
+      - $ref: '#/components/parameters/ActorId'
+      - $ref: '#/components/parameters/ObjectId'
+      - $ref: '#/components/parameters/Action'
+      - $ref: '#/components/parameters/From'
+      - $ref: '#/components/parameters/To'
+      - $ref: '#/components/parameters/Page'
+      - $ref: '#/components/parameters/PageSize'
+      - $ref: '#/components/parameters/ObjectType'
+      - $ref: '#/components/parameters/Result'
+      x-required-permission: audit.read
+  /api/v1/settings/mail:
+    get:
+      operationId: getMailSettings
+      tags:
+      - D
+      description: Только уполномоченный администратор; выдаются настройки и passwordConfigured, не сам
+        пароль.
+      responses:
+        '200':
+          description: Успешно
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MailSettingsView'
+          headers:
+            ETag:
+              description: Сильный ETag ресурса (кавычки входят в значение).
+              schema:
+                type: string
+        '400':
+          $ref: '#/components/responses/Error400'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+        default:
+          $ref: '#/components/responses/ApiError'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '403':
+          $ref: '#/components/responses/Error403'
+      x-required-permission: mail.manage
+    put:
+      operationId: setMailSettings
+      tags:
+      - D
+      description: Только уполномоченный администратор. Импорт вложений через TLS; пароль записывается
+        только явно. Повторный импорт дедуплицируется.
+      responses:
+        '200':
+          description: Успешно
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MailSettingsView'
+          headers:
+            ETag:
+              description: Сильный ETag ресурса (кавычки входят в значение).
+              schema:
+                type: string
+        '400':
+          $ref: '#/components/responses/Error400'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+        default:
+          $ref: '#/components/responses/ApiError'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '428':
+          $ref: '#/components/responses/Error428'
+      parameters:
+      - $ref: '#/components/parameters/IfMatch'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MailSettings'
+      x-required-permission: mail.manage
+  /api/v1/backups:
+    get:
+      operationId: listBackups
+      tags:
+      - D
+      description: Только уполномоченный администратор. Статус и целостность совместной копии метаданных
+        и файлов.
+      responses:
+        '200':
+          description: Успешно
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Backup'
+                  totalItems:
+                    type: integer
+                    format: int64
+                    minimum: 0
+                  page:
+                    type: integer
+                    format: int64
+                    minimum: 1
+                  pageSize:
+                    type: integer
+                    format: int64
+                    minimum: 1
+                    maximum: 100
+                required:
+                - data
+                - totalItems
+                - page
+                - pageSize
+                additionalProperties: false
+        '400':
+          $ref: '#/components/responses/Error400'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+        default:
+          $ref: '#/components/responses/ApiError'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '403':
+          $ref: '#/components/responses/Error403'
+      parameters:
+      - $ref: '#/components/parameters/Page'
+      - $ref: '#/components/parameters/PageSize'
+      x-required-permission: backups.read
+    post:
+      operationId: createBackup
+      tags:
+      - D
+      description: Запуск согласованной копии метаданных и файлов как фонового задания; не выдавать секретные
+        файлы через API.
+      responses:
+        '202':
+          description: Успешно
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Backup'
+          headers:
+            Location:
+              schema:
+                type: string
+              description: Относительный URI задания копирования.
+        '400':
+          $ref: '#/components/responses/Error400'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+        default:
+          $ref: '#/components/responses/ApiError'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '507':
+          $ref: '#/components/responses/Error507'
+      parameters:
+      - $ref: '#/components/parameters/IdempotencyKey'
+      x-required-permission: backups.manage
+  /api/v1/backups/{id}:
+    get:
+      operationId: getBackup
+      tags:
+      - D
+      description: Статус фонового резервного копирования и целостности.
+      responses:
+        '200':
+          description: Успешно
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Backup'
+          headers:
+            ETag:
+              schema:
+                type: string
+                description: Сильный ETag ресурса (кавычки входят в значение).
+              description: Версия ресурса для If-Match
+        '400':
+          $ref: '#/components/responses/Error400'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+        default:
+          $ref: '#/components/responses/ApiError'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+      parameters:
+      - $ref: '#/components/parameters/ResourceId'
+      x-required-permission: backups.read
+  /api/v1/backups/{id}/restore:
+    post:
+      operationId: restoreBackup
+      tags:
+      - D
+      description: Запуск отдельного задания восстановления только в заранее настроенной среде восстановления;
+        активную БД не перезаписывать, при отсутствии безопасной цели — 409.
+      responses:
+        '202':
+          description: Успешно
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RestoreJob'
+          headers:
+            Location:
+              schema:
+                type: string
+              description: Относительный URI задания восстановления.
+        '400':
+          $ref: '#/components/responses/Error400'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+        default:
+          $ref: '#/components/responses/ApiError'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '422':
+          $ref: '#/components/responses/Error422'
+      parameters:
+      - $ref: '#/components/parameters/ResourceId'
+      - $ref: '#/components/parameters/IdempotencyKey'
+      x-required-permission: backups.manage
+  /internal/v1/auth/check:
+    post:
+      operationId: checkAccess
+      tags:
+      - D
+      description: Только доверенный серверный модуль с отдельным X-Service-Token и действующей пользовательской
+        сессией. Проверка актуальных прав и связи объекта с заказом; при недоступности данных отказ. 200
+        allowed=false — права отсутствуют, 401 — недействующая идентификация.
+      responses:
+        '200':
+          description: Успешно
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  allowed:
+                    type: boolean
+                  userId:
+                    type: string
+                    format: uuid
+                additionalProperties: false
+                required:
+                - allowed
+                - userId
+        '400':
+          $ref: '#/components/responses/Error400'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+        default:
+          $ref: '#/components/responses/ApiError'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '403':
+          $ref: '#/components/responses/Error403'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AccessCheck'
+      security:
+      - serviceAuth: []
+        bearerAuth: []
+  /internal/v1/audit:
+    post:
+      operationId: recordAudit
+      tags:
+      - D
+      description: Только доверенные серверные модули; принимаются неизменяемые события с уникальным eventId.
+        Bearer необходим для событий с пользовательским действием; фоновые события только от разрешённых
+        служебных идентификаторов. Повтор eventId из той же службы не создаёт дубликат.
+      responses:
+        '201':
+          description: Успешно
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Audit'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+        default:
+          $ref: '#/components/responses/ApiError'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '200':
+          description: Повтор ранее принятого идентичного события.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Audit'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AuditInput'
+      security:
+      - serviceAuth: []
+        bearerAuth: []
+      - serviceAuth: []
+  /api/v1/intake/{id}:
+    get:
+      operationId: getIntake
+      tags:
+      - B
+      description: Только внутренние пользователи; возвращает ETag для назначения заказу.
+      parameters:
+      - $ref: '#/components/parameters/ResourceId'
+      responses:
+        '200':
+          description: Успешно
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Intake'
+          headers:
+            ETag:
+              description: Сильный ETag ресурса (кавычки входят в значение).
+              schema:
+                type: string
+        '400':
+          $ref: '#/components/responses/Error400'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+        default:
+          $ref: '#/components/responses/ApiError'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+      x-required-permission: intake.read
+  /api/v1/backups/{id}/restorations/{restoreId}:
+    get:
+      operationId: getRestoreJob
+      tags:
+      - D
+      description: Статус безопасного задания восстановления и проверки целостности.
+      parameters:
+      - $ref: '#/components/parameters/ResourceId'
+      - $ref: '#/components/parameters/RestoreId'
+      responses:
+        '200':
+          description: Успешно
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RestoreJob'
+          headers:
+            ETag:
+              description: Сильный ETag ресурса (кавычки входят в значение).
+              schema:
+                type: string
+        '400':
+          $ref: '#/components/responses/Error400'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+        default:
+          $ref: '#/components/responses/ApiError'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+      x-required-permission: backups.read
+  /health:
+    get:
+      operationId: health
+      tags:
+      - Service
+      security: []
+      description: Проверка готовности серверного компонента; ответ только о состоянии. 503 при неготовности
+        обязательных зависимостей.
+      responses:
+        '200':
+          description: Успешно
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    enum:
+                    - ok
+                additionalProperties: false
+                required:
+                - status
+        '400':
+          $ref: '#/components/responses/Error400'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+        default:
+          $ref: '#/components/responses/ApiError'
+  /internal/v1/orders/{id}/access/{userId}:
+    get:
+      operationId: getOrderMembership
+      tags:
+      - A
+      security:
+      - serviceAuth: []
+      description: Только назначенная доверенная служба D, отдельная служебная проверка не вызывает D
+        обратно. A возвращает актуальные связи пользователя с заказом (включая основной clientId, partnerIds,
+        assigneeIds и явно заданных участников) из авторитетного состояния. Если заказа нет — 404; если
+        связь отсутствует — kinds пуст. Никаких внутренних данных заказа.
+      parameters:
+      - $ref: '#/components/parameters/ResourceId'
+      - $ref: '#/components/parameters/UserId'
+      responses:
+        '200':
+          description: Успешно
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrderMembership'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+  /api/v1/files/{id}/versions/{versionId}/restore:
+    post:
+      operationId: restoreVersion
+      tags:
+      - B
+      x-required-permission: files.manage
+      description: Только внутренний пользователь. Проверить права на файл и конкретную прежнюю версию.
+        Создать новую текущую неизменяемую версию с теми же байтами и SHA-256, не переписывая предыдущие.
+        У старой версии сохраняются автор и дата; новая фиксирует автора, дату и аудит восстановления.
+        Нельзя восстанавливать версию логически удалённого файла до восстановления самого файла. If-Match
+        относится к файлу, операция проверяет квоту; повтор не создаёт дубликат.
+      parameters:
+      - $ref: '#/components/parameters/ResourceId'
+      - $ref: '#/components/parameters/VersionId'
+      - $ref: '#/components/parameters/IdempotencyKey'
+      - $ref: '#/components/parameters/IfMatch'
+      responses:
+        '201':
+          description: Новая текущая версия создана.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Version'
+          headers:
+            ETag:
+              description: Сильный ETag ресурса (кавычки входят в значение).
+              schema:
+                type: string
+            Location:
+              schema:
+                type: string
+              description: Относительный URI новой версии.
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+        '507':
+          $ref: '#/components/responses/Error507'
+  /api/v1/files/{id}/versions/{versionId}:
+    get:
+      operationId: getVersion
+      tags:
+      - B
+      x-required-permission: files.read
+      description: Метаданные конкретной завершённой версии; проверяется доступ именно к этой версии.
+        404 для скрытой или отсутствующей.
+      parameters:
+      - $ref: '#/components/parameters/ResourceId'
+      - $ref: '#/components/parameters/VersionId'
+      responses:
+        '200':
+          description: Успешно
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Version'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '500':
+          $ref: '#/components/responses/Error500'
+        '503':
+          $ref: '#/components/responses/Error503'
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: 'Непрозрачный токен сессии, передаётся только в Authorization: Bearer по защищённому
+        соединению. Отзыв и отключение аккаунта прекращают доступ немедленно.'
+    serviceAuth:
+      type: apiKey
+      in: header
+      name: X-Service-Token
+      description: Индивидуальный секрет доверенного серверного модуля; только внутренняя сеть, не клиентское
+        приложение. Не заменяет пользовательскую сессию для действий от имени пользователя.
+  schemas:
+    Error:
+      type: object
+      properties:
+        code:
+          type: string
+          description: Стабильный машинный код ошибки.
+        message:
+          type: string
+          description: Безопасное понятное сообщение.
+        requestId:
+          type: string
+          format: uuid
+        details:
+          type: array
+          items:
+            type: object
+            properties:
+              field:
+                type: string
+              reason:
+                type: string
+            additionalProperties: false
+            required:
+            - reason
+      required:
+      - code
+      - message
+      - requestId
+      additionalProperties: false
+      description: Единый ответ об ошибках. code — стабильный машинный код; message — безопасное описание;
+        details — нарушения в отдельных полях; requestId — корреляция. Не раскрывать наличие чужих объектов
+        или секреты.
+    OrderInput:
+      type: object
+      properties:
+        number:
+          type: string
+          minLength: 1
+          maxLength: 128
+        title:
+          type: string
+          minLength: 1
+          maxLength: 256
+        description:
+          type: string
+          maxLength: 10000
+        clientId:
+          type: string
+          format: uuid
+        partnerIds:
+          type: array
+          items:
+            type: string
+            format: uuid
+          uniqueItems: true
+        assigneeIds:
+          type: array
+          items:
+            type: string
+            format: uuid
+          uniqueItems: true
+        source:
+          type: string
+          maxLength: 128
+        deadline:
+          type: string
+          format: date-time
+          nullable: true
+        workflowId:
+          type: string
+          format: uuid
+      required:
+      - number
+      - title
+      - clientId
+      - workflowId
+      additionalProperties: false
+      description: Номер заказа уникален; source — источник обращения. workflowId при создании копирует
+        этапы шаблона в заказ; изменение ссылки не заменяет историю или текущий этап.
+    Order:
+      type: object
+      properties:
+        number:
+          type: string
+          minLength: 1
+          maxLength: 128
+        title:
+          type: string
+          minLength: 1
+          maxLength: 256
+        description:
+          type: string
+          maxLength: 10000
+        clientId:
+          type: string
+          format: uuid
+        partnerIds:
+          type: array
+          items:
+            type: string
+            format: uuid
+          uniqueItems: true
+        assigneeIds:
+          type: array
+          items:
+            type: string
+            format: uuid
+          uniqueItems: true
+        source:
+          type: string
+          maxLength: 128
+        deadline:
+          type: string
+          format: date-time
+          nullable: true
+        workflowId:
+          type: string
+          format: uuid
+        id:
+          type: string
+          format: uuid
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+        archived:
+          type: boolean
+        externalStatus:
+          type: string
+        currentStageId:
+          type: string
+          format: uuid
+          nullable: true
+      additionalProperties: false
+      required:
+      - number
+      - title
+      - clientId
+      - workflowId
+      - id
+      - createdAt
+      - updatedAt
+      - archived
+      - externalStatus
+      - deadline
+      - partnerIds
+      - assigneeIds
+      - currentStageId
+    ExternalOrder:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        number:
+          type: string
+          description: Уникальный номер заказа.
+        title:
+          type: string
+          description: Название заказа.
+        deadline:
+          type: string
+          format: date-time
+          nullable: true
+        externalStatus:
+          type: string
+          description: Статус, видимый внешнему пользователю.
+      required:
+      - id
+      - number
+      - title
+      - externalStatus
+      - deadline
+      additionalProperties: false
+      description: Строго белый список полей для клиента и партнёра; внутренние сведения и идентификаторы
+        сотрудников исключены.
+    OrderView:
+      oneOf:
+      - $ref: '#/components/schemas/Order'
+      - $ref: '#/components/schemas/ExternalOrder'
+      description: 'Ровно одна форма ответа: внутренняя Order или внешняя ExternalOrder. Схемы закрыты;
+        ни одни внутренние поля не возвращаются во внешней форме.'
+    Stage:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+          minLength: 1
+          maxLength: 128
+        externalStatus:
+          type: string
+          minLength: 1
+          maxLength: 128
+        position:
+          type: integer
+          format: int64
+          minimum: 0
+      required:
+      - id
+      - name
+      - externalStatus
+      - position
+      additionalProperties: false
+    WorkflowInput:
+      type: object
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 128
+        stages:
+          type: array
+          items:
+            $ref: '#/components/schemas/StageInput'
+          minItems: 1
+      required:
+      - name
+      - stages
+      additionalProperties: false
+    Workflow:
+      type: object
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 128
+        stages:
+          type: array
+          items:
+            $ref: '#/components/schemas/Stage'
+          minItems: 1
+        id:
+          type: string
+          format: uuid
+        archived:
+          type: boolean
+      additionalProperties: false
+      required:
+      - name
+      - stages
+      - id
+      - archived
+    CommentInput:
+      type: object
+      properties:
+        text:
+          type: string
+          minLength: 1
+          maxLength: 10000
+        visibility:
+          type: string
+          enum:
+          - internal
+          - external
+      required:
+      - text
+      - visibility
+      additionalProperties: false
+      description: Клиент и партнёр могут создавать только external комментарии в доступном заказе. internal
+        доступны только сотрудникам с правом чтения внутренних сведений.
+    Comment:
+      type: object
+      properties:
+        text:
+          type: string
+          minLength: 1
+          maxLength: 10000
+        visibility:
+          type: string
+          enum:
+          - internal
+          - external
+        id:
+          type: string
+          format: uuid
+        authorId:
+          type: string
+          format: uuid
+        createdAt:
+          type: string
+          format: date-time
+      additionalProperties: false
+      required:
+      - text
+      - visibility
+      - id
+      - authorId
+      - createdAt
+    History:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        fromStageId:
+          type: string
+          format: uuid
+          nullable: true
+        toStageId:
+          type: string
+          format: uuid
+        actorId:
+          type: string
+          format: uuid
+        createdAt:
+          type: string
+          format: date-time
+        stageName:
+          type: string
+          description: Название нового этапа на момент перехода.
+        fromStageName:
+          type: string
+          nullable: true
+        fromExternalStatus:
+          type: string
+          nullable: true
+        toExternalStatus:
+          type: string
+          minLength: 1
+      required:
+      - id
+      - toStageId
+      - actorId
+      - createdAt
+      - stageName
+      - fromStageId
+      - fromStageName
+      - fromExternalStatus
+      - toExternalStatus
+      additionalProperties: false
+      description: Неизменяемый снимок названий и публичных статусов на момент перехода; изменение или
+        архивирование шаблона не меняет историю.
+    Participant:
+      type: object
+      properties:
+        userId:
+          type: string
+          format: uuid
+        kind:
+          type: string
+          enum:
+          - employee
+          - client
+          - partner
+      required:
+      - userId
+      - kind
+      additionalProperties: false
+    UploadInput:
+      type: object
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 255
+        mediaType:
+          type: string
+          maxLength: 255
+        size:
+          type: integer
+          format: int64
+          minimum: 5000
+          maximum: 5000000000
+        sha256:
+          type: string
+          pattern: ^[a-f0-9]{64}$
+        orderId:
+          type: string
+          format: uuid
+          nullable: true
+        fileId:
+          type: string
+          format: uuid
+          nullable: true
+        visibility:
+          type: string
+          enum:
+          - internal
+          - external
+        source:
+          type: string
+          enum:
+          - local
+          - email
+          - messenger
+          - usb
+          - shared_folder
+      required:
+      - name
+      - size
+      - sha256
+      - visibility
+      - source
+      additionalProperties: false
+      description: Имя сохраняется как метаданные, никогда не используется как путь. orderId отсутствует/null
+        для входящего материала; только уполномоченный сотрудник создаёт непривязанные материалы. fileId
+        — существующий файл для новой версии; принадлежность и видимость проверяются сервером. Внешний
+        пользователь может загрузить только external в доступный заказ, source=email зарезервирован для
+        импорта. sha256 — нижний регистр.
+    Upload:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        offset:
+          type: integer
+          format: int64
+          minimum: 0
+          maximum: 5000000000
+        size:
+          type: integer
+          format: int64
+          minimum: 5000
+          maximum: 5000000000
+        state:
+          type: string
+          enum:
+          - pending
+          - complete
+          - cancelled
+          - failed
+        fileId:
+          type: string
+          format: uuid
+          nullable: true
+        versionId:
+          type: string
+          format: uuid
+          nullable: true
+        maxChunkSize:
+          type: integer
+          format: int64
+          minimum: 1
+          maximum: 8388608
+        expiresAt:
+          type: string
+          format: date-time
+      required:
+      - id
+      - offset
+      - size
+      - state
+      - maxChunkSize
+      - expiresAt
+      additionalProperties: false
+      description: offset — число подтверждённых записанных байтов, не превышает size. Pending сессия
+        сохраняется до expiresAt и допускает возобновление. Complete только после проверки полного размера
+        и SHA-256; в complete обязательны fileId и versionId. maxChunkSize не превышает 8 МиБ.
+    Version:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        fileId:
+          type: string
+          format: uuid
+        number:
+          type: integer
+          format: int64
+          minimum: 1
+        name:
+          type: string
+          minLength: 1
+          maxLength: 255
+        mediaType:
+          type: string
+          nullable: true
+        size:
+          type: integer
+          format: int64
+          minimum: 5000
+          maximum: 5000000000
+        sha256:
+          type: string
+          pattern: ^[a-f0-9]{64}$
+        authorId:
+          type: string
+          format: uuid
+          nullable: true
+        createdAt:
+          type: string
+          format: date-time
+        source:
+          type: string
+          enum:
+          - local
+          - email
+          - messenger
+          - usb
+          - shared_folder
+        visibility:
+          type: string
+          enum:
+          - internal
+          - external
+      required:
+      - id
+      - fileId
+      - number
+      - name
+      - size
+      - sha256
+      - authorId
+      - createdAt
+      - visibility
+      - source
+      - mediaType
+      additionalProperties: false
+      description: Версия неизменяема. Для фонового почтового импорта authorId может быть null; источник
+        и учётная запись службы фиксируются в аудите.
+    File:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        orderId:
+          type: string
+          format: uuid
+          nullable: true
+        deleted:
+          type: boolean
+        currentVersion:
+          $ref: '#/components/schemas/Version'
+      required:
+      - id
+      - deleted
+      - currentVersion
+      - orderId
+      additionalProperties: false
+      description: currentVersion — последняя видимая завершённая версия для конкретного пользователя.
+        Если ни одной версии не доступно — 404/исключение из списка. Обычный список исключает логически
+        удалённые файлы.
+    Intake:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        fileId:
+          type: string
+          format: uuid
+        source:
+          type: string
+          enum:
+          - local
+          - email
+          - messenger
+          - usb
+          - shared_folder
+        receivedAt:
+          type: string
+          format: date-time
+        orderId:
+          type: string
+          format: uuid
+          nullable: true
+      required:
+      - id
+      - fileId
+      - source
+      - receivedAt
+      - orderId
+      additionalProperties: false
+    UserInput:
+      type: object
+      properties:
+        login:
+          type: string
+          minLength: 1
+          maxLength: 128
+        displayName:
+          type: string
+          minLength: 1
+          maxLength: 256
+        password:
+          type: string
+          format: password
+          writeOnly: true
+          minLength: 12
+          maxLength: 128
+        roleIds:
+          type: array
+          items:
+            type: string
+            format: uuid
+          uniqueItems: true
+        enabled:
+          type: boolean
+        kind:
+          type: string
+          enum:
+          - administrator
+          - employee
+          - client
+          - partner
+      required:
+      - login
+      - displayName
+      - password
+      - roleIds
+      - kind
+      additionalProperties: false
+      description: Пароли не возвращаются, хранятся защищёнными хэшами. kind определяет предельную область
+        доступа независимо от ролей; внешние аккаунты не могут получить внутренние полномочия. Изменение
+        kind требует повторной проверки связей и отзыва всех сессий; нельзя повысить внешний аккаунт через
+        обычное действие создания/редактирования заказа.
+    User:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        login:
+          type: string
+          minLength: 1
+          maxLength: 128
+        displayName:
+          type: string
+          minLength: 1
+          maxLength: 256
+        roleIds:
+          type: array
+          items:
+            type: string
+            format: uuid
+          uniqueItems: true
+        enabled:
+          type: boolean
+        kind:
+          type: string
+          enum:
+          - administrator
+          - employee
+          - client
+          - partner
+      required:
+      - id
+      - login
+      - displayName
+      - roleIds
+      - enabled
+      - kind
+      additionalProperties: false
+    RoleInput:
+      type: object
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 128
+        permissions:
+          type: array
+          items:
+            $ref: '#/components/schemas/PermissionCode'
+          uniqueItems: true
+      required:
+      - name
+      - permissions
+      additionalProperties: false
+    Role:
+      type: object
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 128
+        permissions:
+          type: array
+          items:
+            $ref: '#/components/schemas/PermissionCode'
+          uniqueItems: true
+        id:
+          type: string
+          format: uuid
+      additionalProperties: false
+      required:
+      - name
+      - permissions
+      - id
+    Audit:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        actorId:
+          type: string
+          format: uuid
+          nullable: true
+        createdAt:
+          type: string
+          format: date-time
+        objectType:
+          type: string
+          description: Тип объекта аудита.
+        objectId:
+          type: string
+          format: uuid
+          nullable: true
+        action:
+          type: string
+          description: Действие над объектом.
+        result:
+          type: string
+          enum:
+          - success
+          - failure
+        eventId:
+          type: string
+          format: uuid
+        service:
+          type: string
+          minLength: 1
+          maxLength: 128
+      required:
+      - id
+      - createdAt
+      - objectType
+      - action
+      - result
+      - eventId
+      - service
+      - actorId
+      - objectId
+      additionalProperties: false
+    Login:
+      type: object
+      properties:
+        login:
+          type: string
+          description: Имя учётной записи.
+        password:
+          type: string
+          format: password
+          writeOnly: true
+          minLength: 1
+          maxLength: 128
+      required:
+      - login
+      - password
+      additionalProperties: false
+    Session:
+      type: object
+      properties:
+        accessToken:
+          type: string
+          description: Токен доступа Bearer.
+        expiresAt:
+          type: string
+          format: date-time
+        user:
+          $ref: '#/components/schemas/User'
+        permissions:
+          type: array
+          items:
+            $ref: '#/components/schemas/PermissionCode'
+          uniqueItems: true
+      required:
+      - accessToken
+      - expiresAt
+      - user
+      - permissions
+      additionalProperties: false
+    MailSettings:
+      type: object
+      properties:
+        enabled:
+          type: boolean
+        host:
+          type: string
+          minLength: 1
+          maxLength: 253
+        port:
+          type: integer
+          format: int64
+          minimum: 1
+          maximum: 65535
+        username:
+          type: string
+          maxLength: 256
+        password:
+          type: string
+          format: password
+          writeOnly: true
+          maxLength: 4096
+        mailbox:
+          type: string
+          minLength: 1
+          maxLength: 255
+          default: INBOX
+        tlsMode:
+          type: string
+          enum:
+          - implicit_tls
+          - starttls
+      required:
+      - enabled
+      additionalProperties: false
+      description: Для enabled=true обязательны host, port, tlsMode, username, mailbox и сохранённый/новый
+        пароль. Пароль отсутствует в запросе — сохранить прежний; отключение останавливает импорт. Проверка
+        TLS обязательна. Повторное вложение дедуплицируется по учётной записи, папке, UIDVALIDITY, UID
+        и индексу вложения, с проверкой SHA-256; спорное соответствие заказу остаётся во входящих.
+    Backup:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        state:
+          type: string
+          enum:
+          - pending
+          - running
+          - complete
+          - failed
+        createdAt:
+          type: string
+          format: date-time
+        completedAt:
+          type: string
+          format: date-time
+          nullable: true
+        integrity:
+          type: string
+          enum:
+          - unknown
+          - valid
+          - invalid
+        size:
+          type: integer
+          format: int64
+          minimum: 0
+          nullable: true
+      required:
+      - id
+      - state
+      - createdAt
+      - integrity
+      additionalProperties: false
+    AccessCheck:
+      type: object
+      properties:
+        action:
+          $ref: '#/components/schemas/PermissionCode'
+        objectType:
+          type: string
+          enum:
+          - system
+          - order
+          - workflow
+          - comment
+          - file
+          - version
+          - upload
+          - intake
+          - user
+          - role
+          - audit
+          - mail
+          - backup
+        objectId:
+          type: string
+          format: uuid
+          nullable: true
+        orderId:
+          type: string
+          format: uuid
+          nullable: true
+      required:
+      - action
+      - objectType
+      additionalProperties: false
+      description: Серверные модули передают переданный пользователем Bearer и собственный X-Service-Token.
+        objectId и orderId берутся из авторитетного состояния, а не из неподтверждённого запроса клиента.
+        D проверяет сессию, kind, разрешение и membership заказа из модуля A/авторитетного общего хранилища.
+        При недоступности источника — отказ (fail closed), не доверять флагу от клиента. D получает факт
+        членства через GET /internal/v1/orders/{id}/access/{userId}; при операциях на коллекции разрешение
+        не заменяет фильтрацию объектов.
+    StageInput:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+          minLength: 1
+          maxLength: 128
+        externalStatus:
+          type: string
+          minLength: 1
+          maxLength: 128
+        position:
+          type: integer
+          format: int64
+          minimum: 0
+      additionalProperties: false
+      required:
+      - name
+      - externalStatus
+      - position
+      description: id передаётся для существующего этапа; отсутствует при создании, UUID выдаёт сервер.
+        Позиции без повторов, начиная с 0.
+    PermissionCode:
+      type: string
+      enum:
+      - orders.read
+      - orders.write
+      - orders.archive
+      - workflows.read
+      - workflows.write
+      - comments.read
+      - comments.write
+      - orders.history.read
+      - orders.participants.manage
+      - orders.internal.read
+      - orders.stages.manage
+      - files.read
+      - files.upload
+      - files.manage
+      - intake.read
+      - intake.manage
+      - users.read
+      - users.manage
+      - roles.read
+      - roles.manage
+      - audit.read
+      - mail.manage
+      - backups.read
+      - backups.manage
+    CurrentUser:
+      type: object
+      properties:
+        user:
+          $ref: '#/components/schemas/User'
+        permissions:
+          type: array
+          items:
+            $ref: '#/components/schemas/PermissionCode'
+          uniqueItems: true
+      additionalProperties: false
+      required:
+      - user
+      - permissions
+      description: Разрешения эффективные на текущий момент. Клиент использует только для отображения
+        интерфейса; сервер всё равно проверяет каждую операцию.
+    AuditInput:
+      type: object
+      properties:
+        eventId:
+          type: string
+          format: uuid
+        objectType:
+          type: string
+          enum:
+          - system
+          - order
+          - workflow
+          - comment
+          - file
+          - version
+          - upload
+          - intake
+          - user
+          - role
+          - audit
+          - mail
+          - backup
+        objectId:
+          type: string
+          format: uuid
+          nullable: true
+        action:
+          type: string
+          minLength: 1
+          maxLength: 128
+        result:
+          type: string
+          enum:
+          - success
+          - failure
+      additionalProperties: false
+      required:
+      - eventId
+      - objectType
+      - objectId
+      - action
+      - result
+      description: eventId выдаёт модуль-источник при сохранении события; D дедуплицирует его в рамках
+        службы. actorId, service, id и createdAt определяются сервером, не принимаются в теле. Без Bearer
+        разрешены только фоновые события уполномоченной службы (actorId=null).
+    MailSettingsView:
+      type: object
+      properties:
+        enabled:
+          type: boolean
+        host:
+          type: string
+          minLength: 1
+          maxLength: 253
+        port:
+          type: integer
+          format: int64
+          minimum: 1
+          maximum: 65535
+        username:
+          type: string
+          maxLength: 256
+        mailbox:
+          type: string
+          minLength: 1
+          maxLength: 255
+          default: INBOX
+        tlsMode:
+          type: string
+          enum:
+          - implicit_tls
+          - starttls
+        passwordConfigured:
+          type: boolean
+      additionalProperties: false
+      required:
+      - enabled
+      - passwordConfigured
+    RestoreJob:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        backupId:
+          type: string
+          format: uuid
+        state:
+          type: string
+          enum:
+          - pending
+          - running
+          - complete
+          - failed
+        createdAt:
+          type: string
+          format: date-time
+        completedAt:
+          type: string
+          format: date-time
+          nullable: true
+        integrity:
+          type: string
+          enum:
+          - unknown
+          - valid
+          - invalid
+      additionalProperties: false
+      required:
+      - id
+      - backupId
+      - state
+      - createdAt
+      - integrity
+      description: Восстановление только в заранее настроенную изолированную среду восстановления; клиент
+        не задаёт путь, БД или адрес и не может перезаписать активный стенд.
+    OrderPatch:
+      type: object
+      properties:
+        number:
+          type: string
+          minLength: 1
+          maxLength: 128
+        title:
+          type: string
+          minLength: 1
+          maxLength: 256
+        description:
+          type: string
+          maxLength: 10000
+        clientId:
+          type: string
+          format: uuid
+        partnerIds:
+          type: array
+          items:
+            type: string
+            format: uuid
+          uniqueItems: true
+        assigneeIds:
+          type: array
+          items:
+            type: string
+            format: uuid
+          uniqueItems: true
+        source:
+          type: string
+          maxLength: 128
+        deadline:
+          type: string
+          format: date-time
+          nullable: true
+        workflowId:
+          type: string
+          format: uuid
+      additionalProperties: false
+      minProperties: 1
+    WorkflowPatch:
+      type: object
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 128
+        stages:
+          type: array
+          items:
+            $ref: '#/components/schemas/StageInput'
+          minItems: 1
+      additionalProperties: false
+      minProperties: 1
+    UserPatch:
+      type: object
+      properties:
+        login:
+          type: string
+          minLength: 1
+          maxLength: 128
+        displayName:
+          type: string
+          minLength: 1
+          maxLength: 256
+        password:
+          type: string
+          format: password
+          writeOnly: true
+          minLength: 12
+          maxLength: 128
+        roleIds:
+          type: array
+          items:
+            type: string
+            format: uuid
+          uniqueItems: true
+        enabled:
+          type: boolean
+        kind:
+          type: string
+          enum:
+          - administrator
+          - employee
+          - client
+          - partner
+      additionalProperties: false
+      minProperties: 1
+    RolePatch:
+      type: object
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 128
+        permissions:
+          type: array
+          items:
+            $ref: '#/components/schemas/PermissionCode'
+          uniqueItems: true
+      additionalProperties: false
+      minProperties: 1
+    UploadOffsetConflict:
+      type: object
+      properties:
+        code:
+          type: string
+          enum:
+          - UPLOAD_OFFSET_MISMATCH
+        message:
+          type: string
+        requestId:
+          type: string
+          format: uuid
+        offset:
+          type: integer
+          format: int64
+          minimum: 0
+          maximum: 5000000000
+      additionalProperties: false
+      required:
+      - code
+      - message
+      - requestId
+      - offset
+    OrderMembership:
+      type: object
+      properties:
+        orderId:
+          type: string
+          format: uuid
+        userId:
+          type: string
+          format: uuid
+        kinds:
+          type: array
+          items:
+            type: string
+            enum:
+            - employee
+            - client
+            - partner
+          uniqueItems: true
+        archived:
+          type: boolean
+      additionalProperties: false
+      required:
+      - orderId
+      - userId
+      - kinds
+      - archived
+      description: Проверенный факт связи с заказом; пустой kinds означает отсутствие связи. Не является
+        разрешением и не допускается выдавать этот ответ внешним клиентам.
+  responses:
+    Error400:
+      description: Некорректный запрос
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    Error401:
+      description: Нет действующей сессии или служебной идентификации
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+      headers:
+        WWW-Authenticate:
+          schema:
+            type: string
+          description: Bearer при отказе пользовательской сессии.
+    Error403:
+      description: Нет необходимого разрешения
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    Error404:
+      description: Объект не найден или недоступен
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    Error409:
+      description: Конфликт состояния ресурса или запрос с этим ключом ещё выполняется
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    Error412:
+      description: ETag не совпал
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    Error413:
+      description: Превышен размер файла или блока
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    Error416:
+      description: Недопустимый диапазон байтов
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+      headers:
+        Content-Range:
+          schema:
+            type: string
+          description: bytes */<полный размер>
+    Error422:
+      description: Некорректные данные или тот же Idempotency-Key с другим телом
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    Error428:
+      description: Требуется If-Match
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    Error429:
+      description: Ограничение частоты запросов
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+      headers:
+        Retry-After:
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+          description: Секунды до следующей попытки.
+    Error500:
+      description: Внутренняя ошибка
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    Error503:
+      description: Сервис или необходимая зависимость недоступны
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    Error507:
+      description: Недостаточно места или превышена квота
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    ApiError:
+      description: Ошибка API
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+  parameters:
+    Q:
+      name: q
+      in: query
+      required: false
+      schema:
+        type: string
+        description: Поисковый запрос.
+    AssigneeId:
+      name: assigneeId
+      in: query
+      required: false
+      schema:
+        type: string
+        format: uuid
+    ClientId:
+      name: clientId
+      in: query
+      required: false
+      schema:
+        type: string
+        format: uuid
+    Archived:
+      name: archived
+      in: query
+      required: false
+      schema:
+        type: boolean
+    StageId:
+      name: stageId
+      in: query
+      required: false
+      schema:
+        type: string
+        format: uuid
+    SortBy:
+      name: sortBy
+      in: query
+      required: false
+      schema:
+        type: string
+        enum:
+        - createdAt
+        - updatedAt
+        - deadline
+        - number
+    SortOrder:
+      name: sortOrder
+      in: query
+      required: false
+      schema:
+        type: string
+        enum:
+        - asc
+        - desc
+    Page:
+      name: page
+      in: query
+      required: false
+      schema:
+        type: integer
+        minimum: 1
+        default: 1
+    PageSize:
+      name: pageSize
+      in: query
+      required: false
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 20
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      schema:
+        type: string
+        minLength: 16
+        maxLength: 128
+      description: Уникальный ключ операции; повторять тот же ключ только для точно того же запроса.
+    ResourceId:
+      name: id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    IfMatch:
+      name: If-Match
+      in: header
+      required: true
+      schema:
+        type: string
+        minLength: 3
+        maxLength: 256
+      description: Сильный ETag из последнего GET/успешной записи; * не допускается.
+    UploadOffset:
+      name: Upload-Offset
+      in: header
+      required: true
+      schema:
+        type: integer
+        format: int64
+        minimum: 0
+        maximum: 5000000000
+      description: Ожидаемое текущее число подтверждённых байтов.
+    OrderId:
+      name: orderId
+      in: query
+      required: false
+      schema:
+        type: string
+        format: uuid
+    Deleted:
+      name: deleted
+      in: query
+      required: false
+      schema:
+        type: boolean
+    VersionId:
+      name: versionId
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    Range:
+      name: Range
+      in: header
+      required: false
+      schema:
+        type: string
+        pattern: ^bytes=(?:[0-9]+-[0-9]*|-[0-9]+)$
+      description: Один байтовый диапазон, например bytes=500- (для возобновления).
+    IfRange:
+      name: If-Range
+      in: header
+      required: false
+      schema:
+        type: string
+      description: ETag неизменяемой версии. При несовпадении сервер возвращает полный 200.
+    Assigned:
+      name: assigned
+      in: query
+      required: false
+      schema:
+        type: boolean
+    ActorId:
+      name: actorId
+      in: query
+      required: false
+      schema:
+        type: string
+        format: uuid
+    ObjectId:
+      name: objectId
+      in: query
+      required: false
+      schema:
+        type: string
+        format: uuid
+    Action:
+      name: action
+      in: query
+      required: false
+      schema:
+        type: string
+        description: Фильтр по действию.
+    From:
+      name: from
+      in: query
+      required: false
+      schema:
+        type: string
+        format: date-time
+    To:
+      name: to
+      in: query
+      required: false
+      schema:
+        type: string
+        format: date-time
+    ObjectType:
+      name: objectType
+      in: query
+      required: false
+      schema:
+        type: string
+        enum:
+        - system
+        - order
+        - workflow
+        - comment
+        - file
+        - version
+        - upload
+        - intake
+        - user
+        - role
+        - audit
+        - mail
+        - backup
+    Result:
+      name: result
+      in: query
+      required: false
+      schema:
+        type: string
+        enum:
+        - success
+        - failure
+    RestoreId:
+      name: restoreId
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    UserId:
+      name: userId
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+tags:
+- name: A
+  description: Заказы, этапы и web-кабинет
+- name: B
+  description: Файлы, передачи, версии и входящие материалы
+- name: D
+  description: Идентификация, доступ, настройки и аудит
+- name: Service
+  description: Проверка готовности сервиса

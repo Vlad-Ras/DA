@@ -1,0 +1,15 @@
+[Unit]
+Description=DA deployment from reviewed develop
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=%h/.config/da/deploy.env
+Environment=DOCKER_HOST=unix://%t/docker.sock
+ExecStart=%h/.local/lib/da/deploy.sh
+CPUQuota=100%
+MemoryMax=2560M
+MemorySwapMax=0
+UMask=0077
+TimeoutStartSec=45min
