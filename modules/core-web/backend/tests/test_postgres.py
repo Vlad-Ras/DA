@@ -1741,6 +1741,7 @@ def test_m5_discussion_visibility_history_and_draft_protection(local_db) -> None
                 employee, order_id, draft, "m5-discussion-msg-002", uuid4()
             )
             assert replay == visible
+            task_ids = {}
             for index, person in enumerate((partner, other_partner)):
                 tasks = PartnerTaskService(engine, lambda: datetime.now(UTC), AsyncMock())
                 task = await tasks.create(
@@ -1751,6 +1752,7 @@ def test_m5_discussion_visibility_history_and_draft_protection(local_db) -> None
                     f"m6-fixture-task-{index}",
                     uuid4(),
                 )
+                task_ids[person.id] = task.id
                 await discussion.create(
                     employee,
                     order_id,
@@ -1763,6 +1765,18 @@ def test_m5_discussion_visibility_history_and_draft_protection(local_db) -> None
                     f"m5-discussion-partner-{index}",
                     uuid4(),
                 )
+            partner_actor = Actor(
+                partner.id, "partner", partner.permissions | {"orders.partner_tasks.read"}
+            )
+            own = await discussion.list_comments(
+                partner_actor, order_id, 1, 100, partner_task_id=task_ids[partner.id]
+            )
+            assert own["totalItems"] == 1 and own["data"][0]["text"] == "partner-only-0"
+            with pytest.raises(ApiFailure) as denied:
+                await discussion.list_comments(
+                    partner_actor, order_id, 1, 100, partner_task_id=task_ids[other_partner.id]
+                )
+            assert denied.value.status == 404
             listing = await discussion.list_comments(client, order_id, 1, 100)
             assert listing["totalItems"] == 1
             assert listing["data"][0]["id"] == str(visible.id)
@@ -2321,7 +2335,9 @@ def test_m6_partner_task_results_rework_and_revocation(local_db) -> None:
     from sqlalchemy import func, select
 
     from da_core.db import runtime_engine
+    from da_core.document_service import DocumentService
     from da_core.errors import ApiFailure
+    from da_core.materials_domain import PinReceipt
     from da_core.order_service import OrderService
     from da_core.orders_domain import Actor, OrderDraft, VerifiedParty
     from da_core.partner_domain import PartnerTaskDraft
@@ -2342,7 +2358,15 @@ def test_m6_partner_task_results_rework_and_revocation(local_db) -> None:
             }
         ),
     )
-    perms = frozenset({"orders.read", "orders.partner_tasks.read", "orders.partner_tasks.execute"})
+    perms = frozenset(
+        {
+            "orders.read",
+            "orders.partner_tasks.read",
+            "orders.partner_tasks.execute",
+            "orders.documents.read",
+            "files.read",
+        }
+    )
     partner = Actor(uuid4(), "partner", perms)
     outsider = Actor(uuid4(), "partner", perms)
 
@@ -2469,6 +2493,57 @@ def test_m6_partner_task_results_rework_and_revocation(local_db) -> None:
                     result_text="Без файла",
                 )
             assert error.value.status == 409
+
+            async def refresh(token):
+                assert token == "fixture-partner"
+                return partner
+
+            async def pin(intent, token):
+                assert token == "fixture-partner"
+                receipt = PinReceipt(
+                    link_id=intent.id,
+                    file_id=intent.file_id,
+                    version_id=intent.version_id,
+                    size=5000,
+                    sha256="b" * 64,
+                    ready=True,
+                    visibility="external",
+                    name="result.pdf",
+                )
+                storage.lookup_pin.return_value = receipt
+                return receipt
+
+            storage.pin.side_effect = pin
+            documents = DocumentService(
+                engine, lambda: datetime.now(UTC), storage, refresh, material.id
+            )
+            pinned = await documents.attach_partner_result(
+                partner, oid, uuid4(), uuid4(), "m6-partner-result-pin", uuid4(), "fixture-partner"
+            )
+            assert (
+                pinned.intent.state == "active"
+                and pinned.intent.visibility.partner_task_id == material.id
+            )
+            listing = await documents.list_links(partner, oid, 1, 20, None, material.id)
+            assert listing["totalItems"] == 1
+            with pytest.raises(ApiFailure) as denied:
+                await documents.list_links(outsider, oid, 1, 20, None, material.id)
+            assert denied.value.status == 404
+            with pytest.raises(ApiFailure) as denied:
+                await orders.get(partner, oid)
+            assert denied.value.status == 404
+            submitted_file = await tasks.command(
+                partner,
+                oid,
+                material.id,
+                "submit",
+                "m6-partner-file-submit",
+                started.tag,
+                uuid4(),
+                result_links=[pinned.intent.id],
+            )
+            assert submitted_file.state == "submitted"
+
         finally:
             await engine.dispose()
 

@@ -36,6 +36,7 @@ from da_core.order_models import orders
 from da_core.order_service import find
 from da_core.orders_domain import Actor
 from da_core.partner_access import task_clause, task_grant, validate_target
+from da_core.partner_models import partner_tasks
 from da_core.production_models import order_stages
 
 
@@ -298,11 +299,83 @@ class DocumentService:
         clock: Callable[[], datetime],
         storage: FileStoragePort,
         refresh_actor: Callable[[str], Awaitable[Actor]],
+        partner_task_id: UUID | None = None,
     ) -> None:
         self.engine = engine
         self.clock = clock
         self.storage = storage
         self.refresh_actor = refresh_actor
+        self.partner_task_id = partner_task_id
+
+    def _pin_authorize(self, actor: Actor) -> None:
+        if self.partner_task_id is None:
+            manage(actor)
+            return
+        if actor.kind != "partner":
+            raise forbidden()
+        for permission in (
+            "orders.partner_tasks.read",
+            "orders.partner_tasks.execute",
+            "orders.documents.read",
+            "files.read",
+        ):
+            actor.require(permission)
+
+    async def _pin_scope(
+        self,
+        conn: AsyncConnection,
+        actor: Actor,
+        intent: DocumentIntent,
+        *,
+        creator: UUID | None = None,
+        mutating: bool = True,
+    ) -> None:
+        if self.partner_task_id is None:
+            return
+        if (
+            intent.visibility.partner_task_id != self.partner_task_id
+            or intent.visibility.partner_id != actor.id
+            or intent.visibility.audiences != frozenset({"internal", "partner"})
+            or intent.category != "partner"
+            or intent.stage_id is not None
+            or intent.required
+            or intent.approval_mode != "none"
+            or (creator is not None and creator != actor.id)
+        ):
+            raise forbidden()
+        if not await task_grant(conn, actor, intent.order_id, self.partner_task_id):
+            raise not_found()
+        state = await conn.scalar(
+            select(partner_tasks.c.state).where(
+                partner_tasks.c.id == self.partner_task_id,
+            )
+        )
+        if mutating and state != "accepted":
+            raise ApiFailure(409, "TASK_TRANSITION_CONFLICT", "Сначала примите работу")
+
+    async def attach_partner_result(
+        self,
+        actor: Actor,
+        order_id: UUID,
+        file_id: UUID,
+        version_id: UUID,
+        key: str,
+        correlation: UUID,
+        bearer: str,
+    ) -> DocumentSnapshot:
+        if self.partner_task_id is None:
+            raise forbidden()
+        draft = DocumentDraft(
+            file_id=file_id,
+            version_id=version_id,
+            category="partner",
+            visibility=DocumentVisibility(
+                audiences=frozenset({"internal", "partner"}),
+                partner_id=actor.id,
+                partner_task_id=self.partner_task_id,
+            ),
+        )
+        return await self.attach(actor, order_id, draft, key, correlation, bearer)
 
     async def reserve_link(
         self,
@@ -312,7 +385,7 @@ class DocumentService:
         key: str,
         correlation: UUID,
     ) -> DocumentSnapshot:
-        manage(actor)
+        self._pin_authorize(actor)
         # Sets must be canonical for idempotent requests across process restarts.
         payload = draft.model_dump(mode="json")
         payload["visibility"]["audiences"] = sorted(draft.visibility.audiences)
@@ -325,6 +398,13 @@ class DocumentService:
             if operation.prior is not None:
                 current = await get_link(conn, order_id, operation.prior.intent.id)
                 await validate_scope(conn, actor, current.intent)
+                await self._pin_scope(
+                    conn,
+                    actor,
+                    current.intent,
+                    creator=current.created_by,
+                    mutating=current.intent.state == "pending",
+                )
                 return current
             writeable(order)
             intent = DocumentIntent(
@@ -333,9 +413,12 @@ class DocumentService:
                 **draft.model_dump(exclude={"replaces_id", "replace_match"}),
             )
             await validate_scope(conn, actor, intent)
+            await self._pin_scope(conn, actor, intent)
             await validate_write_target(conn, intent)
             replacement_revision = None
             if draft.replaces_id:
+                if self.partner_task_id is not None:
+                    raise forbidden()
                 previous = await get_link(conn, order_id, draft.replaces_id)
                 await validate_scope(conn, actor, previous.intent)
                 require_active(previous.intent)
@@ -399,11 +482,18 @@ class DocumentService:
         receipt: PinReceipt,
         correlation: UUID,
     ) -> DocumentSnapshot:
-        manage(actor)
+        self._pin_authorize(actor)
         async with self.engine.begin() as conn:
             order = await find(conn, actor, pending.intent.order_id, lock=True)
             current = await get_link(conn, pending.intent.order_id, pending.intent.id)
             await validate_scope(conn, actor, current.intent)
+            await self._pin_scope(
+                conn,
+                actor,
+                current.intent,
+                creator=current.created_by,
+                mutating=current.intent.state == "pending",
+            )
             confirmed = confirm_pin(current.intent, receipt)
             if current.intent.state == "active":
                 return current
@@ -480,7 +570,7 @@ class DocumentService:
         fresh = await self.refresh_actor(bearer)
         if fresh.id != expected.id or fresh.kind != expected.kind:
             raise forbidden()
-        manage(fresh)
+        self._pin_authorize(fresh)
         return fresh
 
     async def attach(
@@ -510,11 +600,18 @@ class DocumentService:
     async def pending_for_actor(
         self, actor: Actor, order_id: UUID, link_id: UUID
     ) -> DocumentSnapshot:
-        manage(actor)
+        self._pin_authorize(actor)
         async with self.engine.begin() as conn:
             await find(conn, actor, order_id, lock=True)
             current = await get_link(conn, order_id, link_id)
             await validate_scope(conn, actor, current.intent)
+            await self._pin_scope(
+                conn,
+                actor,
+                current.intent,
+                creator=current.created_by,
+                mutating=current.intent.state == "pending",
+            )
             return current
 
     async def reconcile(
