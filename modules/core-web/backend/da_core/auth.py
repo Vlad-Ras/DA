@@ -13,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, StrictBool, ValidationError
 
 from da_core.errors import ApiFailure, forbidden
 from da_core.orders_domain import Actor, Kind, PartyKind, VerifiedParty
+from da_core.rate_limit import RateLimitExceeded, RequestLimiter, is_public_a_path
 
 
 class User(BaseModel):
@@ -79,10 +80,16 @@ def authorize_d_service(request: Request) -> None:
 class AuthClient:
     """No cached permissions, no local fallback, and no client-controlled service URL."""
 
-    def __init__(self, transport: httpx.AsyncBaseTransport | None = None) -> None:
+    def __init__(
+        self,
+        transport: httpx.AsyncBaseTransport | None = None,
+        *,
+        limiter: RequestLimiter | None = None,
+    ) -> None:
         self.url = os.getenv("DA_AUTH_URL")
         self.service_token = dedicated_token("DA_A_TO_D_TOKEN")
         self.transport = transport
+        self.limiter = limiter
 
     def service_client(self) -> httpx.AsyncClient:
         if not self.url or not self.service_token:
@@ -142,6 +149,17 @@ class AuthClient:
                 actor = Actor(me.user.id, me.user.kind, frozenset(me.permissions))
                 if not me.user.enabled:
                     raise forbidden()
+                if self.limiter is not None and is_public_a_path(request.url.path):
+                    # D verified the bearer. Do not trust an ID/IP supplied by
+                    # the caller, nor charge multiple permission checks twice.
+                    charged = getattr(request.state, "rate_limited_actor", None)
+                    if charged is not None and charged != actor.id:
+                        raise auth_unavailable()
+                    if charged is None:
+                        retry_after = self.limiter.actor_request(actor.id)
+                        if retry_after is not None:
+                            raise RateLimitExceeded(retry_after)
+                        request.state.rate_limited_actor = actor.id
                 actor.require(permission, internal=internal)
                 # D confirms global permission; A checks object membership.
                 response = await client.post(
