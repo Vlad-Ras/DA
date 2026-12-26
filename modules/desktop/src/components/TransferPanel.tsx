@@ -29,13 +29,17 @@ const stateTones: Record<TransferState, string> = {
 export default function TransferPanel({ transfers, onPause, onResume, onCancel, onClearDone }: TransferPanelProps) {
   if (!transfers.length) return null;
   const hasDone = transfers.some((t) => t.state === 'done');
+  const queuedCount = transfers.filter((t) => t.state === 'queued' || t.state === 'uploading').length;
 
   return (
     <section className="panel transfer-panel" aria-live="polite">
       <div className="panel-head">
         <div>
-          <h2>Передача файлов</h2>
-          <small>Потоковая передача с проверкой контрольной суммы SHA-256</small>
+          <h2>Очередь загрузки файлов ({transfers.length})</h2>
+          <small>
+            {queuedCount > 0 ? `В очереди и загрузке: ${queuedCount} · ` : ''}
+            Потоковая передача с проверкой контрольной суммы SHA-256
+          </small>
         </div>
         {hasDone && (
           <button type="button" className="btn secondary" onClick={onClearDone}>
@@ -90,8 +94,9 @@ export default function TransferPanel({ transfers, onPause, onResume, onCancel, 
                   </button>
                 )}
                 {item.state !== 'done' && (
-                  <button type="button" className="icon-btn" aria-label={`Отменить ${item.name}`} onClick={() => onCancel(item.id)}>
+                  <button type="button" className="btn secondary" aria-label={`Отменить ${item.name}`} onClick={() => onCancel(item.id)}>
                     <Trash2 size={16} strokeWidth={1.75} />
+                    Отменить
                   </button>
                 )}
               </div>

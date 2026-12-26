@@ -3,12 +3,39 @@ export type Visibility = 'internal' | 'external';
 export type MaterialSource = 'local' | 'email' | 'messenger' | 'usb' | 'shared_folder';
 export type ParticipantKind = 'employee' | 'client' | 'partner';
 export type TransferState = 'queued' | 'uploading' | 'paused' | 'error' | 'done';
+export type OrderState = 'draft' | 'active' | 'paused' | 'completed' | 'delivered' | 'cancelled';
+export type StageState = 'pending' | 'ready' | 'in_progress' | 'completed' | 'skipped';
+export type OrderTransitionAction =
+  | 'start'
+  | 'pause'
+  | 'resume'
+  | 'complete'
+  | 'deliver'
+  | 'cancel'
+  | 'reopen'
+  | 'block'
+  | 'unblock';
+export type StageTransitionAction = 'start' | 'complete' | 'skip' | 'rework';
 
 export interface WorkflowStage {
   id: string;
   name: string;
   externalStatus: string;
   position: number;
+  required?: boolean;
+  readiness?: Array<'manual' | 'materials' | 'approvals'>;
+  dependsOnPositions?: number[];
+  approvalMode?: 'none' | 'employee' | 'client' | 'both' | null;
+}
+
+export interface OrderStage extends WorkflowStage {
+  state: StageState;
+  assigneeId: string | null;
+  accepted: boolean;
+  deadline: string | null;
+  deadlineDate: string | null;
+  overdue: boolean;
+  needsReview: boolean;
 }
 
 export interface StageInput {
@@ -16,6 +43,10 @@ export interface StageInput {
   name: string;
   externalStatus: string;
   position: number;
+  required?: boolean;
+  readiness?: Array<'manual' | 'materials' | 'approvals'>;
+  dependsOnPositions?: number[];
+  approvalMode?: 'none' | 'employee' | 'client' | 'both' | null;
 }
 
 export interface Workflow {
@@ -25,46 +56,59 @@ export interface Workflow {
   stages: WorkflowStage[];
 }
 
+export interface WorkflowVersion {
+  id: string;
+  workflowId: string;
+  version: number;
+  draftRevision: number;
+  name: string;
+  publishedAt: string;
+  publishedBy: string;
+  stages: WorkflowStage[];
+}
+
 export interface Order {
   id: string;
   number: string;
   title: string;
   description?: string;
-  clientId: string;
+  clientId: string | null;
   partnerIds: string[];
   assigneeIds: string[];
   source?: string;
   deadline: string | null;
-  workflowId: string;
+  deadlineDate?: string | null;
+  workflowId: string | null;
+  workflowVersionId?: string | null;
   createdAt: string;
   updatedAt: string;
   archived: boolean;
   externalStatus: string;
   currentStageId: string | null;
+  state: OrderState;
+  blocked?: boolean;
+  overdue?: boolean;
 }
 
 export interface OrderInput {
-  number?: string;
   title: string;
-  clientId: string;
-  workflowId: string;
+  clientId?: string | null;
   description?: string;
   deadline?: string | null;
+  deadlineDate?: string | null;
   source?: string;
   partnerIds?: string[];
   assigneeIds?: string[];
+  confirmRequired?: boolean;
 }
 
 export interface OrderPatch {
-  number?: string;
   title?: string;
   description?: string;
-  clientId?: string;
-  partnerIds?: string[];
-  assigneeIds?: string[];
   source?: string;
   deadline?: string | null;
-  workflowId?: string;
+  deadlineDate?: string | null;
+  confirmRequired?: boolean;
 }
 
 export interface CommentItem {
@@ -77,14 +121,15 @@ export interface CommentItem {
 
 export interface HistoryItem {
   id: string;
-  fromStageId: string | null;
-  toStageId: string;
   actorId: string;
   createdAt: string;
-  stageName: string;
-  fromStageName: string | null;
-  fromExternalStatus: string | null;
-  toExternalStatus: string;
+  action?: string;
+  reason?: string;
+  stageId?: string;
+  stageName?: string;
+  fromStageName?: string | null;
+  toExternalStatus?: string;
+  stageChanges?: Array<{ stageId: string; stageName: string }>;
 }
 
 export interface Participant {
@@ -174,6 +219,8 @@ export interface ResourceWithMeta<T> {
 
 export interface TransferItem {
   id: string;
+  createKey: string;
+  completeKey: string;
   uploadId: string | null;
   name: string;
   size: number;

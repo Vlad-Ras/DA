@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Archive, ArrowDown, ArrowUp, Plus, Save, Trash2, X } from 'lucide-react';
+import { Archive, ArrowDown, ArrowUp, CheckCircle2, Plus, Save, Trash2, X } from 'lucide-react';
 import type { ApiClient } from '../api/client';
 import type { StageInput, Workflow } from '../types';
 import { useFocusTrap } from '../utils/focusTrap';
@@ -144,6 +144,21 @@ export default function WorkflowsModal({
     }
   }
 
+  async function handlePublish() {
+    if (selectedId === 'new' || !etag || archived) return;
+    setBusy(true);
+    try {
+      const res = await api.publishWorkflow(selectedId, etag);
+      const fresh = await api.getWorkflow(selectedId);
+      setEtag(fresh.etag);
+      await onChanged(`Опубликована версия ${res.data.version} шаблона «${res.data.name}».`);
+    } catch (error) {
+      onError(error);
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function handleArchive() {
     if (selectedId === 'new' || !etag) return;
     setBusy(true);
@@ -176,7 +191,7 @@ export default function WorkflowsModal({
         <div className="modal-head">
           <div>
             <h2 id="workflows-modal-title">Настройка этапов</h2>
-            <p>Шаблоны копируются в новые заказы. Изменение или архивирование не меняет историю существующих заказов.</p>
+            <p>Шаблоны публикуются в неизменяемые версии и назначаются заказам без изменения истории существующих заказов.</p>
           </div>
           <button type="button" className="icon-btn" aria-label="Закрыть" onClick={onClose}>
             <X size={16} strokeWidth={1.75} />
@@ -304,6 +319,12 @@ export default function WorkflowsModal({
                 >
                   <Archive size={16} strokeWidth={1.75} />
                   Архивировать
+                </button>
+              )}
+              {canWrite && selectedId !== 'new' && !archived && (
+                <button type="button" className="btn secondary" onClick={() => void handlePublish()} disabled={busy}>
+                  <CheckCircle2 size={16} strokeWidth={1.75} />
+                  Опубликовать версию
                 </button>
               )}
               <button type="button" className="btn secondary" onClick={onClose}>

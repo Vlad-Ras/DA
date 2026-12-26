@@ -8,11 +8,14 @@ import '@fontsource/exo-2/700.css';
 import '@fontsource/exo-2/800.css';
 import './styles.css';
 import { applyDesignTokens } from './theme';
+import ErrorBoundary from './components/ErrorBoundary';
 import App from './App';
 
 applyDesignTokens();
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>
-    <App />
+    <ErrorBoundary>
+      <App />
+    </ErrorBoundary>
   </React.StrictMode>
 );

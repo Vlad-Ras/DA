@@ -9,11 +9,14 @@ import {
   FileText,
   History,
   MessageSquare,
+  Pause,
+  Play,
   Plus,
   RefreshCw,
   RotateCcw,
   Save,
   Send,
+  SkipForward,
   SlidersHorizontal,
   Trash2,
   Upload,
@@ -29,14 +32,25 @@ import type {
   LocalOpenedFile,
   MaterialSource,
   Order,
+  OrderStage,
+  OrderTransitionAction,
   Participant,
   ParticipantKind,
   StageInput,
+  StageTransitionAction,
   Visibility,
-  WorkflowStage
+  Workflow
 } from '../types';
 import { useFocusTrap } from '../utils/focusTrap';
-import { formatBytes, formatDate, formatDateTime, visibilityLabel } from '../utils/format';
+import {
+  formatBytes,
+  formatDate,
+  formatDateTime,
+  historyActionLabel,
+  orderStateLabel,
+  stageStateLabel,
+  visibilityLabel
+} from '../utils/format';
 import ConfirmDialog from './ConfirmDialog';
 import Status from './Status';
 
@@ -47,6 +61,7 @@ interface OrderDetailModalProps {
   api: ApiClient;
   order: Order | null;
   etag: string | null;
+  workflows: Workflow[];
   permissions: string[];
   openedFiles: Record<string, LocalOpenedFile>;
   onClose: () => void;
@@ -63,6 +78,7 @@ export default function OrderDetailModal({
   api,
   order,
   etag,
+  workflows,
   permissions,
   openedFiles,
   onClose,
@@ -77,15 +93,21 @@ export default function OrderDetailModal({
   const [tab, setTab] = useState<TabId>('overview');
   const [busy, setBusy] = useState(false);
   const [conflict, setConflict] = useState(false);
-  const [stages, setStages] = useState<WorkflowStage[]>([]);
+  const [stages, setStages] = useState<OrderStage[]>([]);
   const [stagesEtag, setStagesEtag] = useState<string | null>(null);
+  const [stagesError, setStagesError] = useState<string | null>(null);
   const [editingStages, setEditingStages] = useState(false);
   const [draftStages, setDraftStages] = useState<StageInput[]>([]);
+  const [selectedWorkflowId, setSelectedWorkflowId] = useState('');
   const [comments, setComments] = useState<CommentItem[]>([]);
+  const [commentsError, setCommentsError] = useState<string | null>(null);
   const [history, setHistory] = useState<HistoryItem[]>([]);
+  const [historyError, setHistoryError] = useState<string | null>(null);
   const [participants, setParticipants] = useState<Participant[]>([]);
   const [participantsEtag, setParticipantsEtag] = useState<string | null>(null);
+  const [participantsError, setParticipantsError] = useState<string | null>(null);
   const [files, setFiles] = useState<ApiFile[]>([]);
+  const [filesError, setFilesError] = useState<string | null>(null);
   const [versionsFile, setVersionsFile] = useState<ApiFile | null>(null);
   const [versions, setVersions] = useState<FileVersion[]>([]);
   const [versionsEtag, setVersionsEtag] = useState<string | null>(null);
@@ -109,39 +131,70 @@ export default function OrderDetailModal({
 
   useFocusTrap(open && !confirmArchive && !deleteFileTarget, modalRef);
 
-  const hasPerm = (code: string) => !permissions.length || permissions.includes(code);
+  const hasPerm = (code: string) => permissions.includes(code);
 
   const syncForm = useCallback((o: Order) => {
     setEditTitle(o.title);
     setEditSource(o.source || '');
-    setEditDeadline(o.deadline ? o.deadline.slice(0, 10) : '');
+    const dateVal = o.deadlineDate || (o.deadline ? o.deadline.slice(0, 10) : '');
+    setEditDeadline(dateVal);
     setEditDescription(o.description || '');
+    setSelectedWorkflowId(o.workflowId || '');
   }, []);
 
   const loadOrderData = useCallback(
     async (orderId: string) => {
       setBusy(true);
       setConflict(false);
+      setStagesError(null);
+      setCommentsError(null);
+      setHistoryError(null);
+      setParticipantsError(null);
+      setFilesError(null);
       try {
-        const [fresh, stRes, cRes, hRes, pRes, fRes] = await Promise.all([
-          api.getOrder(orderId),
-          api.listOrderStages(orderId).catch(() => ({ data: { data: [], totalItems: 0, page: 1, pageSize: 100 }, etag: null })),
-          api.listOrderComments(orderId).catch(() => ({ data: [], totalItems: 0, page: 1, pageSize: 100 })),
-          api.listOrderHistory(orderId).catch(() => ({ data: [], totalItems: 0, page: 1, pageSize: 100 })),
-          api.listOrderParticipants(orderId).catch(() => ({ data: { data: [], totalItems: 0, page: 1, pageSize: 100 }, etag: null })),
-          api.listFiles({ orderId, deleted: false }).catch(() => ({ data: [], totalItems: 0, page: 1, pageSize: 100 }))
-        ]);
+        const fresh = await api.getOrder(orderId);
         onOrderUpdated(fresh.data, fresh.etag);
         syncForm(fresh.data);
-        const sortedStages = [...stRes.data.data].sort((a, b) => a.position - b.position);
-        setStages(sortedStages);
-        setStagesEtag(stRes.etag);
+        const [stRes, cRes, hRes, pRes, fRes] = await Promise.allSettled([
+          api.listOrderStages(orderId),
+          api.listOrderComments(orderId),
+          api.listOrderHistory(orderId),
+          api.listOrderParticipants(orderId),
+          api.listFiles({ orderId, deleted: false })
+        ]);
+        if (stRes.status === 'fulfilled') {
+          setStages([...stRes.value.data.data].sort((a, b) => a.position - b.position));
+          setStagesEtag(stRes.value.etag);
+        } else {
+          setStages([]);
+          setStagesError(stRes.reason instanceof Error ? stRes.reason.message : 'Не удалось загрузить этапы заказа.');
+        }
         setEditingStages(false);
-        setComments(cRes.data);
-        setHistory(hRes.data);
-        setParticipants(pRes.data.data);
-        setParticipantsEtag(pRes.etag);
-        setFiles(fRes.data);
+        if (cRes.status === 'fulfilled') {
+          setComments(cRes.value.data);
+        } else {
+          setComments([]);
+          setCommentsError(cRes.reason instanceof Error ? cRes.reason.message : 'Не удалось загрузить комментарии.');
+        }
+        if (hRes.status === 'fulfilled') {
+          setHistory(hRes.value.data);
+        } else {
+          setHistory([]);
+          setHistoryError(hRes.reason instanceof Error ? hRes.reason.message : 'Не удалось загрузить историю.');
+        }
+        if (pRes.status === 'fulfilled') {
+          setParticipants(pRes.value.data.data);
+          setParticipantsEtag(pRes.value.etag);
+        } else {
+          setParticipants([]);
+          setParticipantsError(pRes.reason instanceof Error ? pRes.reason.message : 'Не удалось загрузить участников.');
+        }
+        if (fRes.status === 'fulfilled') {
+          setFiles(fRes.value.data);
+        } else {
+          setFiles([]);
+          setFilesError(fRes.reason instanceof Error ? fRes.reason.message : 'Не удалось загрузить материалы.');
+        }
       } catch (error) {
         onError(error);
       } finally {
@@ -185,8 +238,8 @@ export default function OrderDetailModal({
         {
           title: editTitle.trim(),
           description: editDescription.trim(),
-          source: editSource.trim() || undefined,
-          deadline: editDeadline ? new Date(`${editDeadline}T12:00:00.000Z`).toISOString() : null
+          ...(editSource.trim() ? { source: editSource.trim() } : {}),
+          deadlineDate: editDeadline || null
         },
         etag
       );
@@ -214,15 +267,56 @@ export default function OrderDetailModal({
     }
   }
 
-  async function handleStageChange(stageId: string) {
-    if (!order || !etag || order.currentStageId === stageId) return;
+  async function handleOrderTransition(action: OrderTransitionAction) {
+    if (!order || !etag) return;
     setBusy(true);
     try {
-      const res = await api.changeOrderStage(order.id, stageId, etag);
+      const res = await api.transitionOrder(order.id, { action }, etag);
       setConflict(false);
-      onOrderUpdated(res.data, res.etag, `Этап заказа ${res.data.number} обновлён.`);
-      const hRes = await api.listOrderHistory(order.id);
-      setHistory(hRes.data);
+      onOrderUpdated(res.data, res.etag, `Состояние заказа ${res.data.number}: ${orderStateLabel(res.data.state)}.`);
+      await loadOrderData(order.id);
+    } catch (error) {
+      handleMutationError(error);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleStageTransition(stageId: string, action: StageTransitionAction) {
+    if (!order || !etag) return;
+    setBusy(true);
+    try {
+      await api.transitionStage(order.id, stageId, { action }, etag);
+      setConflict(false);
+      await loadOrderData(order.id);
+      onOrderUpdated(order, etag, `Состояние этапа обновлено.`);
+    } catch (error) {
+      handleMutationError(error);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleApplyWorkflow() {
+    if (!order || !etag || !selectedWorkflowId) return;
+    setBusy(true);
+    try {
+      let versionsRes = await api.listWorkflowVersions(selectedWorkflowId);
+      let latestVersion = versionsRes.data[0];
+      if (!latestVersion && hasPerm('workflows.write')) {
+        const wfMeta = await api.getWorkflow(selectedWorkflowId);
+        if (wfMeta.etag) {
+          const pub = await api.publishWorkflow(selectedWorkflowId, wfMeta.etag);
+          latestVersion = pub.data;
+        }
+      }
+      if (!latestVersion) {
+        throw new Error('У выбранного шаблона нет опубликованной версии. Опубликуйте версию в «Настройка этапов».');
+      }
+      const applied = await api.applyWorkflowVersion(order.id, selectedWorkflowId, latestVersion.id, etag);
+      setConflict(false);
+      onOrderUpdated(applied.data, applied.etag, 'Шаблон этапов назначен заказу.');
+      await loadOrderData(order.id);
     } catch (error) {
       handleMutationError(error);
     } finally {
@@ -348,7 +442,9 @@ export default function OrderDetailModal({
     }
   }
 
-  const currentStageIndex = stages.findIndex((s) => s.id === order.currentStageId);
+  const activeWorkflows = workflows.filter((w) => !w.archived);
+  const canManageLifecycle = hasPerm('orders.lifecycle.manage') && !order.archived;
+  const canExecuteStages = hasPerm('orders.stages.execute') && !order.archived && order.state === 'active';
 
   return (
     <div
@@ -365,10 +461,11 @@ export default function OrderDetailModal({
           <div>
             <div className="detail-title-row">
               <h2 id="order-detail-title">{order.title}</h2>
-              <Status value={order.archived ? 'Архив' : order.externalStatus} />
+              <Status value={order.archived ? 'Архив' : orderStateLabel(order.state)} />
+              {order.externalStatus && <Status value={order.externalStatus} />}
             </div>
             <p>
-              Заказ {order.number} · Срок: {formatDate(order.deadline)} · Обновлён: {formatDateTime(order.updatedAt)}
+              Заказ {order.number} · Срок: {formatDate(order.deadlineDate || order.deadline)} · Обновлён: {formatDateTime(order.updatedAt)}
             </p>
           </div>
           <div className="modal-head-actions">
@@ -420,10 +517,59 @@ export default function OrderDetailModal({
 
         {tab === 'overview' && (
           <div className="tab-body">
+            {canManageLifecycle && (
+              <div className="lifecycle-bar">
+                <span className="section-label">Состояние заказа: {orderStateLabel(order.state)}</span>
+                <div className="file-card-actions">
+                  {order.state === 'draft' && (
+                    <button type="button" className="btn primary" disabled={busy} onClick={() => void handleOrderTransition('start')}>
+                      <Play size={16} strokeWidth={1.75} />
+                      Запустить в работу
+                    </button>
+                  )}
+                  {order.state === 'active' && (
+                    <>
+                      <button type="button" className="btn secondary" disabled={busy} onClick={() => void handleOrderTransition('pause')}>
+                        <Pause size={16} strokeWidth={1.75} />
+                        Приостановить
+                      </button>
+                      <button type="button" className="btn primary" disabled={busy} onClick={() => void handleOrderTransition('complete')}>
+                        <Check size={16} strokeWidth={1.75} />
+                        Завершить заказ
+                      </button>
+                    </>
+                  )}
+                  {order.state === 'paused' && (
+                    <button type="button" className="btn primary" disabled={busy} onClick={() => void handleOrderTransition('resume')}>
+                      <Play size={16} strokeWidth={1.75} />
+                      Возобновить
+                    </button>
+                  )}
+                  {order.state === 'completed' && (
+                    <>
+                      <button type="button" className="btn primary" disabled={busy} onClick={() => void handleOrderTransition('deliver')}>
+                        <Check size={16} strokeWidth={1.75} />
+                        Выдать клиенту
+                      </button>
+                      <button type="button" className="btn secondary" disabled={busy} onClick={() => void handleOrderTransition('reopen')}>
+                        <RotateCcw size={16} strokeWidth={1.75} />
+                        Вернуть в работу
+                      </button>
+                    </>
+                  )}
+                  {(order.state === 'draft' || order.state === 'active' || order.state === 'paused') && (
+                    <button type="button" className="btn danger-outline" disabled={busy} onClick={() => void handleOrderTransition('cancel')}>
+                      Отменить заказ
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+
             <div className="stage-section">
               <div className="wf-stages-head">
-                <div className="section-label">Этапы заказа</div>
-                {!order.archived && hasPerm('orders.stages.manage') && !editingStages && (
+                <div className="section-label">Производственные этапы</div>
+                {!order.archived && hasPerm('orders.stages.manage') && !editingStages && stages.length > 0 && (
                   <button type="button" className="btn secondary" onClick={startEditOrderStages} disabled={busy}>
                     <SlidersHorizontal size={16} strokeWidth={1.75} />
                     Настроить этапы
@@ -431,31 +577,115 @@ export default function OrderDetailModal({
                 )}
               </div>
 
-              {!editingStages ? (
+              {stagesError ? (
+                <div className="conflict-banner" role="alert">
+                  <span>{stagesError}</span>
+                  <button type="button" className="btn secondary" onClick={() => void loadOrderData(order.id)}>
+                    Повторить
+                  </button>
+                </div>
+              ) : !editingStages ? (
                 stages.length ? (
                   <div className="stage-stepper">
                     {stages.map((st, idx) => {
-                      const isCurrent = st.id === order.currentStageId;
-                      const isCompleted = currentStageIndex >= 0 && idx < currentStageIndex;
+                      const isCurrent = st.state === 'in_progress';
+                      const isCompleted = st.state === 'completed';
+                      const isSkipped = st.state === 'skipped';
                       return (
-                        <button
-                          type="button"
+                        <div
                           key={st.id}
-                          className={`stage-chip ${isCurrent ? 'current' : ''} ${isCompleted ? 'completed' : ''}`}
-                          disabled={busy || order.archived || isCurrent || !hasPerm('orders.stages.manage')}
-                          onClick={() => void handleStageChange(st.id)}
+                          className={`stage-card ${isCurrent ? 'current' : ''} ${isCompleted ? 'completed' : ''} ${isSkipped ? 'skipped' : ''}`}
                         >
-                          <span className="stage-index">{isCompleted ? <Check size={14} strokeWidth={2} /> : idx + 1}</span>
-                          <span className="stage-texts">
-                            <b>{st.name}</b>
-                            <small>{st.externalStatus}</small>
-                          </span>
-                        </button>
+                          <div className="stage-card-head">
+                            <span className="stage-index">{isCompleted ? <Check size={14} strokeWidth={2} /> : idx + 1}</span>
+                            <span className="stage-texts">
+                              <b>{st.name}</b>
+                              <small>
+                                {stageStateLabel(st.state)} · {st.externalStatus}
+                              </small>
+                            </span>
+                          </div>
+                          {canExecuteStages && (
+                            <div className="stage-card-actions">
+                              {st.state === 'ready' && (
+                                <button
+                                  type="button"
+                                  className="btn primary"
+                                  disabled={busy}
+                                  onClick={() => void handleStageTransition(st.id, 'start')}
+                                >
+                                  <Play size={16} strokeWidth={1.75} />
+                                  Начать
+                                </button>
+                              )}
+                              {st.state === 'ready' && st.required === false && (
+                                <button
+                                  type="button"
+                                  className="btn secondary"
+                                  disabled={busy}
+                                  onClick={() => void handleStageTransition(st.id, 'skip')}
+                                >
+                                  <SkipForward size={16} strokeWidth={1.75} />
+                                  Пропустить
+                                </button>
+                              )}
+                              {st.state === 'in_progress' && (
+                                <button
+                                  type="button"
+                                  className="btn primary"
+                                  disabled={busy}
+                                  onClick={() => void handleStageTransition(st.id, 'complete')}
+                                >
+                                  <Check size={16} strokeWidth={1.75} />
+                                  Завершить
+                                </button>
+                              )}
+                              {st.state === 'completed' && (
+                                <button
+                                  type="button"
+                                  className="btn secondary"
+                                  disabled={busy}
+                                  onClick={() => void handleStageTransition(st.id, 'rework')}
+                                >
+                                  <RotateCcw size={16} strokeWidth={1.75} />
+                                  На доработку
+                                </button>
+                              )}
+                            </div>
+                          )}
+                        </div>
                       );
                     })}
                   </div>
                 ) : (
-                  <div className="muted-note">Этапы заказа не заданы.</div>
+                  <div className="versions-box">
+                    <div className="muted-note">Этапы ещё не назначены заказу.</div>
+                    {!order.archived && hasPerm('orders.stages.manage') && activeWorkflows.length > 0 && (
+                      <div className="participant-form">
+                        <select
+                          aria-label="Шаблон этапов"
+                          value={selectedWorkflowId}
+                          onChange={(e) => setSelectedWorkflowId(e.target.value)}
+                          disabled={busy}
+                        >
+                          <option value="">Выберите шаблон этапов…</option>
+                          {activeWorkflows.map((wf) => (
+                            <option key={wf.id} value={wf.id}>
+                              {wf.name}
+                            </option>
+                          ))}
+                        </select>
+                        <button
+                          type="button"
+                          className="btn primary"
+                          disabled={busy || !selectedWorkflowId}
+                          onClick={() => void handleApplyWorkflow()}
+                        >
+                          Назначить шаблон
+                        </button>
+                      </div>
+                    )}
+                  </div>
                 )
               ) : (
                 <div className="versions-box">
@@ -588,7 +818,7 @@ export default function OrderDetailModal({
               </div>
               <div className="field-col">
                 <label htmlFor="edit-order-client">Клиент (UUID)</label>
-                <input id="edit-order-client" value={order.clientId} disabled />
+                <input id="edit-order-client" value={order.clientId || 'Не назначен'} disabled />
               </div>
               <div className="field-col field-full">
                 <label htmlFor="edit-order-desc">Описание</label>
@@ -655,7 +885,14 @@ export default function OrderDetailModal({
               </div>
             )}
 
-            {files.length ? (
+            {filesError ? (
+              <div className="conflict-banner" role="alert">
+                <span>{filesError}</span>
+                <button type="button" className="btn secondary" onClick={() => void loadOrderData(order.id)}>
+                  Повторить
+                </button>
+              </div>
+            ) : files.length ? (
               <div className="data-list compact-list">
                 {files.map((file) => {
                   const opened = openedFiles[file.id];
@@ -822,7 +1059,14 @@ export default function OrderDetailModal({
               </form>
             )}
 
-            {comments.length ? (
+            {commentsError ? (
+              <div className="conflict-banner" role="alert">
+                <span>{commentsError}</span>
+                <button type="button" className="btn secondary" onClick={() => void loadOrderData(order.id)}>
+                  Повторить
+                </button>
+              </div>
+            ) : comments.length ? (
               <div className="data-list compact-list">
                 {comments.map((c) => (
                   <div className="comment-card" key={c.id}>
@@ -848,17 +1092,30 @@ export default function OrderDetailModal({
 
         {tab === 'history' && (
           <div className="tab-body">
-            {history.length ? (
+            {historyError ? (
+              <div className="conflict-banner" role="alert">
+                <span>{historyError}</span>
+                <button type="button" className="btn secondary" onClick={() => void loadOrderData(order.id)}>
+                  Повторить
+                </button>
+              </div>
+            ) : history.length ? (
               <div className="data-list compact-list">
                 {history.map((item) => (
                   <div className="data-row" key={item.id}>
                     <History size={18} strokeWidth={1.75} />
                     <div>
                       <b>
-                        {item.fromStageName ? `${item.fromStageName} → ${item.stageName}` : `Начальный этап: ${item.stageName}`}
+                        {item.action
+                          ? historyActionLabel(item.action)
+                          : item.fromStageName
+                            ? `${item.fromStageName} → ${item.stageName}`
+                            : `Этап: ${item.stageName || '—'}`}
                       </b>
                       <small>
-                        Статус: {item.toExternalStatus} · {formatDateTime(item.createdAt)}
+                        {item.toExternalStatus ? `Статус: ${item.toExternalStatus} · ` : ''}
+                        {item.reason ? `Причина: ${item.reason} · ` : ''}
+                        {formatDateTime(item.createdAt)}
                       </small>
                     </div>
                   </div>
@@ -867,7 +1124,7 @@ export default function OrderDetailModal({
             ) : (
               <div className="empty">
                 <History size={24} strokeWidth={1.75} />
-                <b>История переходов пуста</b>
+                <b>История изменений пуста</b>
               </div>
             )}
           </div>
@@ -901,7 +1158,14 @@ export default function OrderDetailModal({
                 </button>
               </form>
             )}
-            {participants.length ? (
+            {participantsError ? (
+              <div className="conflict-banner" role="alert">
+                <span>{participantsError}</span>
+                <button type="button" className="btn secondary" onClick={() => void loadOrderData(order.id)}>
+                  Повторить
+                </button>
+              </div>
+            ) : participants.length ? (
               <div className="data-list compact-list">
                 {participants.map((part) => (
                   <div className="data-row space-between" key={`${part.kind}-${part.userId}`}>

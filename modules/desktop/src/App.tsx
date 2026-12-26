@@ -33,7 +33,7 @@ import {
   WifiOff,
   X
 } from 'lucide-react';
-import { ApiClient, ApiError } from './api/client';
+import { ApiClient, ApiError, validateServerUrl } from './api/client';
 import ConfirmDialog from './components/ConfirmDialog';
 import OrderDetailModal from './components/OrderDetailModal';
 import Status from './components/Status';
@@ -77,26 +77,19 @@ const MAX_FILE_SIZE = 5000000000;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 async function persistToken(token: string | null) {
+  localStorage.removeItem('da.token');
+  if (!window.daDesktop) return;
   if (token) {
-    if (window.daDesktop) {
-      await window.daDesktop.saveSession(token);
-    } else {
-      localStorage.setItem('da.token', token);
-    }
+    await window.daDesktop.saveSession(token);
   } else {
-    if (window.daDesktop) {
-      await window.daDesktop.clearSession();
-    }
-    localStorage.removeItem('da.token');
+    await window.daDesktop.clearSession();
   }
 }
 
 async function readStoredToken(): Promise<string | null> {
-  if (window.daDesktop) {
-    const secure = await window.daDesktop.loadSession();
-    if (secure) return secure;
-  }
-  return localStorage.getItem('da.token');
+  localStorage.removeItem('da.token');
+  if (!window.daDesktop) return null;
+  return await window.daDesktop.loadSession();
 }
 
 function BrandMark({ compact = false }: { compact?: boolean }) {
@@ -119,10 +112,10 @@ export default function App() {
   const [section, setSection] = useState<Section>('orders');
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [server, setServer] = useState(savedBase);
-  const [api] = useState(() => new ApiClient(savedBase, localStorage.getItem('da.token')));
+  const [api] = useState(() => new ApiClient(savedBase, null));
 
   const [session, setSession] = useState<Session | null>(null);
-  const [authRequired, setAuthRequired] = useState(!localStorage.getItem('da.token'));
+  const [authRequired, setAuthRequired] = useState(true);
   const [online, setOnline] = useState(false);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<{ text: string; tone: 'info' | 'success' | 'error' } | null>(null);
@@ -138,6 +131,7 @@ export default function App() {
   const [sortOrder, setSortOrder] = useState<'desc' | 'asc'>('desc');
   const [ordersPage, setOrdersPage] = useState(1);
   const [orders, setOrders] = useState<Order[]>([]);
+  const [ordersError, setOrdersError] = useState<string | null>(null);
   const [totalOrders, setTotalOrders] = useState(0);
   const [selected, setSelected] = useState<Order | null>(null);
   const [selectedEtag, setSelectedEtag] = useState<string | null>(null);
@@ -157,6 +151,7 @@ export default function App() {
   const [formErrors, setFormErrors] = useState<Record<string, string>>({});
 
   const [files, setFiles] = useState<ApiFile[]>([]);
+  const [filesError, setFilesError] = useState<string | null>(null);
   const [filesDeletedFilter, setFilesDeletedFilter] = useState(false);
   const [uploadTargetOrderId, setUploadTargetOrderId] = useState('');
   const [uploadVisibility, setUploadVisibility] = useState<Visibility>('internal');
@@ -169,17 +164,25 @@ export default function App() {
   const [openedFiles, setOpenedFiles] = useState<Record<string, LocalOpenedFile>>({});
 
   const [incoming, setIncoming] = useState<IntakeItem[]>([]);
+  const [incomingError, setIncomingError] = useState<string | null>(null);
   const [incomingFilesMap, setIncomingFilesMap] = useState<Record<string, ApiFile>>({});
   const [incomingOnlyUnassigned, setIncomingOnlyUnassigned] = useState(true);
   const [assignMap, setAssignMap] = useState<Record<string, string>>({});
 
   const [audit, setAudit] = useState<AuditItem[]>([]);
+  const [auditError, setAuditError] = useState<string | null>(null);
   const [auditTotal, setAuditTotal] = useState(0);
   const [auditPage, setAuditPage] = useState(1);
   const [auditTypeFilter, setAuditTypeFilter] = useState('');
   const [auditResultFilter, setAuditResultFilter] = useState('');
 
   const createModalRef = useRef<HTMLFormElement | null>(null);
+  const createOrderKeyRef = useRef<string>(crypto.randomUUID());
+  const createOrderSigRef = useRef<string>('');
+  const ordersReqSeqRef = useRef<number>(0);
+  const transfersRef = useRef<TransferItem[]>([]);
+  const activeTransferIdRef = useRef<string | null>(null);
+  const abortControllersRef = useRef<Map<string, AbortController>>(new Map());
   const pausedTransfersRef = useRef<Set<string>>(new Set());
   const cancelledTransfersRef = useRef<Set<string>>(new Set());
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -190,38 +193,96 @@ export default function App() {
     source: 'local'
   });
 
+  useEffect(() => {
+    transfersRef.current = transfers;
+  }, [transfers]);
+
   useFocusTrap(createOpen, createModalRef);
 
   const permissions = session?.permissions || [];
-  const hasPerm = useCallback((code?: string) => !code || !permissions.length || permissions.includes(code), [permissions]);
+  const hasPerm = useCallback((code?: string) => !code || permissions.includes(code), [permissions]);
 
   const showMessage = useCallback((text: string, tone: 'info' | 'success' | 'error' = 'info') => {
     setNotice({ text, tone });
   }, []);
 
-  const reportError = useCallback((error: unknown) => {
-    if (error instanceof ApiError && error.status === 401) {
-      setAuthRequired(true);
-      setSession(null);
+  const clearSessionState = useCallback(
+    (clearDownloads = false) => {
+      abortControllersRef.current.forEach((ctrl) => ctrl.abort());
+      abortControllersRef.current.clear();
+      activeTransferIdRef.current = null;
+      transfersRef.current = [];
+      api.setToken(null);
       void persistToken(null);
-    }
-    const text = error instanceof Error ? error.message : 'Произошла неизвестная ошибка.';
-    setNotice({ text, tone: 'error' });
-  }, []);
-
-  const applyServerAddress = useCallback(
-    (url: string) => {
-      const normalized = url.trim().replace(/\/+$/, '');
-      setServer(normalized);
-      localStorage.setItem('da.apiBase', normalized);
-      api.setBase(normalized);
+      if (clearDownloads && window.daDesktop) {
+        void window.daDesktop.clearDownloads();
+      }
+      setPassword('');
+      setSession(null);
+      setOrders([]);
+      setOrdersError(null);
+      setTotalOrders(0);
+      setFiles([]);
+      setFilesError(null);
+      setIncoming([]);
+      setIncomingError(null);
+      setIncomingFilesMap({});
+      setAudit([]);
+      setAuditError(null);
+      setAuditTotal(0);
+      setWorkflows([]);
+      setTransfers([]);
+      setOpenedFiles({});
+      setSelected(null);
+      setSelectedEtag(null);
+      setDetailOpen(false);
+      setCreateOpen(false);
+      setWorkflowsOpen(false);
+      setFileVersionsTarget(null);
+      setDeleteFileTarget(null);
+      setAuthRequired(true);
     },
     [api]
   );
 
+  const reportError = useCallback(
+    (error: unknown) => {
+      if (error instanceof ApiError && error.status === 401) {
+        clearSessionState(false);
+      }
+      const text = error instanceof Error ? error.message : 'Произошла неизвестная ошибка.';
+      setNotice({ text, tone: 'error' });
+    },
+    [clearSessionState]
+  );
+
+  const applyServerAddress = useCallback(
+    (url: string): { normalized: string; changed: boolean } => {
+      const normalized = validateServerUrl(url);
+      const previous = api.getBase();
+      const changed = Boolean(previous && previous !== normalized);
+      if (changed) {
+        clearSessionState(true);
+      }
+      setServer(normalized);
+      localStorage.setItem('da.apiBase', normalized);
+      api.setBase(normalized);
+      return { normalized, changed };
+    },
+    [api, clearSessionState]
+  );
+
   const loadOrders = useCallback(
     async (opts?: { q?: string; page?: number; archive?: 'active' | 'archived' | 'all' }) => {
+      if (!hasPerm('orders.read')) {
+        setOrders([]);
+        setTotalOrders(0);
+        setOrdersError(null);
+        return;
+      }
+      const reqSeq = ++ordersReqSeqRef.current;
       setBusy(true);
+      setOrdersError(null);
       const effectiveArchive = opts?.archive ?? archiveFilter;
       try {
         const result = await api.listOrders({
@@ -232,20 +293,30 @@ export default function App() {
           page: opts?.page ?? ordersPage,
           pageSize: 20
         });
+        if (reqSeq !== ordersReqSeqRef.current) return;
         setOrders(result.data);
         setTotalOrders(result.totalItems);
         setOnline(true);
       } catch (error) {
+        if (reqSeq !== ordersReqSeqRef.current) return;
+        const msg = error instanceof Error ? error.message : 'Не удалось загрузить список заказов.';
+        setOrdersError(msg);
         reportError(error);
         setOnline(false);
       } finally {
-        setBusy(false);
+        if (reqSeq === ordersReqSeqRef.current) {
+          setBusy(false);
+        }
       }
     },
-    [api, query, archiveFilter, sortBy, sortOrder, ordersPage, reportError]
+    [api, query, archiveFilter, sortBy, sortOrder, ordersPage, reportError, hasPerm]
   );
 
   const loadWorkflows = useCallback(async () => {
+    if (!hasPerm('workflows.read')) {
+      setWorkflows([]);
+      return;
+    }
     try {
       const result = await api.listWorkflows();
       setWorkflows(result.data);
@@ -257,28 +328,42 @@ export default function App() {
     } catch (error) {
       reportError(error);
     }
-  }, [api, reportError]);
+  }, [api, reportError, hasPerm]);
 
   const loadFiles = useCallback(async () => {
+    if (!hasPerm('files.read')) {
+      setFiles([]);
+      setFilesError(null);
+      return;
+    }
     setBusy(true);
+    setFilesError(null);
     try {
       const result = await api.listFiles({ deleted: filesDeletedFilter });
       setFiles(result.data);
       setOnline(true);
     } catch (error) {
+      const msg = error instanceof Error ? error.message : 'Не удалось загрузить список файлов.';
+      setFilesError(msg);
       reportError(error);
       setOnline(false);
     } finally {
       setBusy(false);
     }
-  }, [api, filesDeletedFilter, reportError]);
+  }, [api, filesDeletedFilter, reportError, hasPerm]);
 
   const loadIncoming = useCallback(async () => {
+    if (!hasPerm('intake.read')) {
+      setIncoming([]);
+      setIncomingError(null);
+      return;
+    }
     setBusy(true);
+    setIncomingError(null);
     try {
       const [intakeRes, filesRes] = await Promise.all([
         api.listIncoming({ assigned: incomingOnlyUnassigned ? false : undefined }),
-        api.listFiles({ deleted: false }).catch(() => ({ data: [] as ApiFile[] }))
+        hasPerm('files.read') ? api.listFiles({ deleted: false }).catch(() => ({ data: [] as ApiFile[] })) : Promise.resolve({ data: [] as ApiFile[] })
       ]);
       setIncoming(intakeRes.data);
       const map: Record<string, ApiFile> = {};
@@ -286,15 +371,24 @@ export default function App() {
       setIncomingFilesMap(map);
       setOnline(true);
     } catch (error) {
+      const msg = error instanceof Error ? error.message : 'Не удалось загрузить входящие материалы.';
+      setIncomingError(msg);
       reportError(error);
       setOnline(false);
     } finally {
       setBusy(false);
     }
-  }, [api, incomingOnlyUnassigned, reportError]);
+  }, [api, incomingOnlyUnassigned, reportError, hasPerm]);
 
   const loadAudit = useCallback(async () => {
+    if (!hasPerm('audit.read')) {
+      setAudit([]);
+      setAuditTotal(0);
+      setAuditError(null);
+      return;
+    }
     setBusy(true);
+    setAuditError(null);
     try {
       const result = await api.listAudit({
         objectType: auditTypeFilter || undefined,
@@ -306,12 +400,14 @@ export default function App() {
       setAuditTotal(result.totalItems);
       setOnline(true);
     } catch (error) {
+      const msg = error instanceof Error ? error.message : 'Не удалось загрузить журнал событий.';
+      setAuditError(msg);
       reportError(error);
       setOnline(false);
     } finally {
       setBusy(false);
     }
-  }, [api, auditTypeFilter, auditResultFilter, auditPage, reportError]);
+  }, [api, auditTypeFilter, auditResultFilter, auditPage, reportError, hasPerm]);
 
   const refreshSection = useCallback(async () => {
     if (section === 'orders') await loadOrders();
@@ -350,10 +446,18 @@ export default function App() {
 
   useEffect(() => {
     if (!authRequired) {
+      const currentNav = NAV_ITEMS.find((n) => n.id === section);
+      if (currentNav?.perm && !hasPerm(currentNav.perm)) {
+        const firstAllowed = NAV_ITEMS.find((n) => hasPerm(n.perm));
+        if (firstAllowed && firstAllowed.id !== section) {
+          setSection(firstAllowed.id);
+          return;
+        }
+      }
       void loadWorkflows();
       void refreshSection();
     }
-  }, [authRequired, loadWorkflows, refreshSection]);
+  }, [authRequired, section, hasPerm, loadWorkflows, refreshSection]);
 
   useEffect(() => {
     if (authRequired || section !== 'orders') return;
@@ -374,7 +478,11 @@ export default function App() {
   async function doLogin(event: React.FormEvent) {
     event.preventDefault();
     const errs: { server?: string; login?: string; password?: string } = {};
-    if (!server.trim()) errs.server = 'Укажите адрес сервера.';
+    try {
+      validateServerUrl(server);
+    } catch (error) {
+      errs.server = error instanceof Error ? error.message : 'Укажите корректный адрес сервера.';
+    }
     if (!login.trim()) errs.login = 'Введите имя учётной записи.';
     if (!password) errs.password = 'Введите пароль.';
     setAuthErrors(errs);
@@ -386,6 +494,7 @@ export default function App() {
       const result = await api.login(login.trim(), password);
       api.setToken(result.accessToken);
       await persistToken(result.accessToken);
+      setPassword('');
       setSession(result);
       setAuthRequired(false);
       setOnline(true);
@@ -401,27 +510,24 @@ export default function App() {
     try {
       await api.logout();
     } catch {}
-    api.setToken(null);
-    await persistToken(null);
-    setSession(null);
-    setSelected(null);
-    setDetailOpen(false);
-    setAuthRequired(true);
+    clearSessionState(true);
     setNotice(null);
   }
 
   async function checkConnection(targetUrl = server) {
-    const normalized = targetUrl.trim().replace(/\/+$/, '');
-    if (!normalized) {
-      setAuthErrors((prev) => ({ ...prev, server: 'Укажите адрес сервера.' }));
-      showMessage('Укажите адрес сервера.', 'error');
+    let normalized: string;
+    try {
+      normalized = validateServerUrl(targetUrl);
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : 'Укажите корректный адрес сервера.';
+      setAuthErrors((prev) => ({ ...prev, server: msg }));
+      showMessage(msg, 'error');
       return;
     }
     setAuthErrors((prev) => ({ ...prev, server: undefined }));
-    api.setBase(normalized);
     setBusy(true);
     try {
-      await api.health();
+      await api.health(normalized);
       setOnline(true);
       showMessage(`Соединение с ${normalized} установлено.`, 'success');
     } catch (error) {
@@ -449,25 +555,48 @@ export default function App() {
 
   async function handleCreateOrder(event: React.FormEvent) {
     event.preventDefault();
+    if (busy) return;
     const errs: Record<string, string> = {};
     if (!form.title.trim()) errs.title = 'Укажите название заказа.';
-    if (!form.clientId.trim()) errs.clientId = 'Укажите UUID клиента.';
-    else if (!UUID_RE.test(form.clientId.trim())) errs.clientId = 'Некорректный формат UUID.';
-    if (!form.workflowId) errs.workflowId = 'Выберите шаблон этапов.';
+    if (form.clientId.trim() && !UUID_RE.test(form.clientId.trim())) {
+      errs.clientId = 'Некорректный формат UUID.';
+    }
     setFormErrors(errs);
     if (Object.keys(errs).length) return;
 
+    const payload = {
+      title: form.title.trim(),
+      ...(form.clientId.trim() ? { clientId: form.clientId.trim() } : {}),
+      ...(form.source.trim() ? { source: form.source.trim() } : {}),
+      ...(form.description.trim() ? { description: form.description.trim() } : {}),
+      ...(form.deadline ? { deadlineDate: form.deadline } : {})
+    };
+    const sig = JSON.stringify(payload);
+    if (createOrderSigRef.current !== sig) {
+      createOrderSigRef.current = sig;
+      createOrderKeyRef.current = crypto.randomUUID();
+    }
+
     setBusy(true);
     try {
-      const created = await api.createOrder({
-        ...(form.number.trim() ? { number: form.number.trim() } : {}),
-        title: form.title.trim(),
-        clientId: form.clientId.trim(),
-        workflowId: form.workflowId,
-        ...(form.source.trim() ? { source: form.source.trim() } : {}),
-        ...(form.description.trim() ? { description: form.description.trim() } : {}),
-        ...(form.deadline ? { deadline: new Date(`${form.deadline}T12:00:00.000Z`).toISOString() } : {})
-      });
+      let created = await api.createOrder(payload, createOrderKeyRef.current);
+      if (form.workflowId && created.etag && hasPerm('orders.stages.manage')) {
+        try {
+          const versionsRes = await api.listWorkflowVersions(form.workflowId);
+          let latestVersion = versionsRes.data[0];
+          if (!latestVersion && hasPerm('workflows.write')) {
+            const wfMeta = await api.getWorkflow(form.workflowId);
+            if (wfMeta.etag) {
+              latestVersion = (await api.publishWorkflow(form.workflowId, wfMeta.etag)).data;
+            }
+          }
+          if (latestVersion) {
+            created = await api.applyWorkflowVersion(created.data.id, form.workflowId, latestVersion.id, created.etag);
+          }
+        } catch {}
+      }
+      createOrderSigRef.current = '';
+      createOrderKeyRef.current = crypto.randomUUID();
       setCreateOpen(false);
       setFormErrors({});
       setForm((old) => ({ ...old, number: '', title: '', source: '', description: '', deadline: '' }));
@@ -497,17 +626,30 @@ export default function App() {
   }
 
   const updateTransfer = useCallback((id: string, patch: Partial<TransferItem>) => {
-    setTransfers((prev) => prev.map((t) => (t.id === id ? { ...t, ...patch } : t)));
+    transfersRef.current = transfersRef.current.map((t) => (t.id === id ? { ...t, ...patch } : t));
+    setTransfers(transfersRef.current);
+  }, []);
+
+  const runTransferRef = useRef<(item: TransferItem) => Promise<void>>(async () => {});
+
+  const pumpQueue = useCallback(() => {
+    if (activeTransferIdRef.current) return;
+    const next = transfersRef.current.find((t) => t.state === 'queued');
+    if (!next) return;
+    activeTransferIdRef.current = next.id;
+    void runTransferRef.current(next);
   }, []);
 
   const runTransfer = useCallback(
     async (item: TransferItem) => {
       pausedTransfersRef.current.delete(item.id);
       cancelledTransfersRef.current.delete(item.id);
+      const controller = new AbortController();
+      abortControllersRef.current.set(item.id, controller);
       updateTransfer(item.id, { state: 'uploading', error: undefined });
+      let uploadId = item.uploadId;
+      let offset = item.uploaded;
       try {
-        let uploadId = item.uploadId;
-        let offset = item.uploaded;
         let maxChunkSize = 1048576;
 
         if (!uploadId) {
@@ -528,27 +670,37 @@ export default function App() {
           if (size < MIN_FILE_SIZE || size > MAX_FILE_SIZE) {
             throw new Error('Допустимый размер файла — от 5 КБ до 5 ГБ.');
           }
-          const created = await api.createUpload({
-            name: item.name,
-            mediaType,
-            size,
-            sha256,
-            orderId: item.orderId,
-            fileId: item.fileId,
-            visibility: item.visibility,
-            source: item.source
-          });
+          if (cancelledTransfersRef.current.has(item.id)) return;
+          if (pausedTransfersRef.current.has(item.id)) {
+            updateTransfer(item.id, { state: 'paused', uploaded: offset });
+            return;
+          }
+          const created = await api.createUpload(
+            {
+              name: item.name,
+              mediaType,
+              size,
+              sha256,
+              orderId: item.orderId,
+              fileId: item.fileId,
+              visibility: item.visibility,
+              source: item.source
+            },
+            item.createKey,
+            controller.signal
+          );
           uploadId = created.id;
           offset = created.offset;
           maxChunkSize = created.maxChunkSize;
           updateTransfer(item.id, { uploadId, size, uploaded: offset });
         } else {
-          const current = await api.getUpload(uploadId);
+          const current = await api.getUpload(uploadId, controller.signal);
           offset = current.offset;
           maxChunkSize = current.maxChunkSize;
           updateTransfer(item.id, { uploaded: offset });
         }
 
+        let consecutiveConflicts = 0;
         while (offset < item.size) {
           if (cancelledTransfersRef.current.has(item.id)) return;
           if (pausedTransfersRef.current.has(item.id)) {
@@ -565,11 +717,16 @@ export default function App() {
             throw new Error('Источник файла потерян.');
           }
           try {
-            const res = await api.appendUploadChunk(uploadId, offset, chunk);
+            const res = await api.appendUploadChunk(uploadId, offset, chunk, controller.signal);
+            if (res.offset > offset) consecutiveConflicts = 0;
             offset = res.offset;
             updateTransfer(item.id, { uploaded: offset });
           } catch (chunkErr) {
             if (chunkErr instanceof ApiError && chunkErr.status === 409 && chunkErr.uploadOffset !== undefined) {
+              consecutiveConflicts += 1;
+              if (consecutiveConflicts > 5) {
+                throw new Error('Повторяющийся конфликт смещения при загрузке файла.');
+              }
               offset = chunkErr.uploadOffset;
               updateTransfer(item.id, { uploaded: offset });
             } else {
@@ -579,18 +736,45 @@ export default function App() {
         }
 
         if (cancelledTransfersRef.current.has(item.id)) return;
-        await api.completeUpload(uploadId);
+        if (pausedTransfersRef.current.has(item.id)) {
+          updateTransfer(item.id, { state: 'paused', uploaded: offset });
+          return;
+        }
+        await api.completeUpload(uploadId, item.completeKey, controller.signal);
         updateTransfer(item.id, { state: 'done', uploaded: item.size });
         showMessage(`Файл «${item.name}» загружен и проверен по SHA-256.`, 'success');
         void loadFiles();
         void loadIncoming();
       } catch (error) {
+        if (cancelledTransfersRef.current.has(item.id)) return;
+        if (pausedTransfersRef.current.has(item.id)) {
+          updateTransfer(item.id, { state: 'paused', uploaded: offset, error: undefined });
+          return;
+        }
         const msg = error instanceof Error ? error.message : 'Ошибка передачи файла.';
         updateTransfer(item.id, { state: 'error', error: msg });
         reportError(error);
+      } finally {
+        abortControllersRef.current.delete(item.id);
+        if (activeTransferIdRef.current === item.id) {
+          activeTransferIdRef.current = null;
+        }
+        pumpQueue();
       }
     },
-    [api, loadFiles, loadIncoming, reportError, showMessage, updateTransfer]
+    [api, loadFiles, loadIncoming, pumpQueue, reportError, showMessage, updateTransfer]
+  );
+
+  runTransferRef.current = runTransfer;
+
+  const enqueueItems = useCallback(
+    (items: TransferItem[]) => {
+      if (!items.length) return;
+      transfersRef.current = [...transfersRef.current, ...items];
+      setTransfers(transfersRef.current);
+      pumpQueue();
+    },
+    [pumpQueue]
   );
 
   const enqueueBrowserFiles = useCallback(
@@ -598,13 +782,47 @@ export default function App() {
       picked: File[],
       opts: { orderId: string | null; fileId: string | null; visibility: Visibility; source: MaterialSource }
     ) => {
+      if (window.daDesktop) {
+        void window.daDesktop
+          .registerDroppedFiles(picked)
+          .then((registered) => {
+            const batch: TransferItem[] = [];
+            for (const f of registered) {
+              if (f.size < MIN_FILE_SIZE || f.size > MAX_FILE_SIZE) {
+                showMessage(`Файл «${f.name}» вне допустимого диапазона (от 5 КБ до 5 ГБ).`, 'error');
+                continue;
+              }
+              batch.push({
+                id: crypto.randomUUID(),
+                createKey: crypto.randomUUID(),
+                completeKey: crypto.randomUUID(),
+                uploadId: null,
+                name: f.name,
+                size: f.size,
+                uploaded: 0,
+                state: 'queued',
+                orderId: opts.orderId,
+                fileId: opts.fileId,
+                visibility: opts.visibility,
+                source: opts.source,
+                localPath: f.path
+              });
+            }
+            enqueueItems(batch);
+          })
+          .catch(reportError);
+        return;
+      }
+      const batch: TransferItem[] = [];
       for (const file of picked) {
         if (file.size < MIN_FILE_SIZE || file.size > MAX_FILE_SIZE) {
           showMessage(`Файл «${file.name}» вне допустимого диапазона (от 5 КБ до 5 ГБ).`, 'error');
           continue;
         }
-        const item: TransferItem = {
+        batch.push({
           id: crypto.randomUUID(),
+          createKey: crypto.randomUUID(),
+          completeKey: crypto.randomUUID(),
           uploadId: null,
           name: file.name,
           size: file.size,
@@ -615,12 +833,11 @@ export default function App() {
           visibility: opts.visibility,
           source: opts.source,
           browserFile: file
-        };
-        setTransfers((prev) => [item, ...prev]);
-        void runTransfer(item);
+        });
       }
+      enqueueItems(batch);
     },
-    [runTransfer, showMessage]
+    [enqueueItems, reportError, showMessage]
   );
 
   const pickFilesForUpload = useCallback(
@@ -629,13 +846,16 @@ export default function App() {
         try {
           const chosen = await window.daDesktop.selectFiles();
           if (!chosen.length) return;
+          const batch: TransferItem[] = [];
           for (const f of chosen) {
             if (f.size < MIN_FILE_SIZE || f.size > MAX_FILE_SIZE) {
               showMessage(`Файл «${f.name}» вне допустимого диапазона (от 5 КБ до 5 ГБ).`, 'error');
               continue;
             }
-            const item: TransferItem = {
+            batch.push({
               id: crypto.randomUUID(),
+              createKey: crypto.randomUUID(),
+              completeKey: crypto.randomUUID(),
               uploadId: null,
               name: f.name,
               size: f.size,
@@ -646,10 +866,9 @@ export default function App() {
               visibility: opts.visibility,
               source: opts.source,
               localPath: f.path
-            };
-            setTransfers((prev) => [item, ...prev]);
-            void runTransfer(item);
+            });
           }
+          enqueueItems(batch);
         } catch (error) {
           reportError(error);
         }
@@ -658,7 +877,7 @@ export default function App() {
         fileInputRef.current?.click();
       }
     },
-    [reportError, runTransfer, showMessage]
+    [enqueueItems, reportError, showMessage]
   );
 
   const uploadLocalPathAsVersion = useCallback(
@@ -673,63 +892,85 @@ export default function App() {
           showMessage('Размер изменённого файла вне диапазона от 5 КБ до 5 ГБ.', 'error');
           return;
         }
-        const item: TransferItem = {
-          id: crypto.randomUUID(),
-          uploadId: null,
-          name: opened.name,
-          size: stat.size,
-          uploaded: 0,
-          state: 'queued',
-          orderId: opened.orderId,
-          fileId: opened.fileId,
-          visibility: opened.visibility,
-          source: 'local',
-          localPath: opened.localPath
-        };
-        setTransfers((prev) => [item, ...prev]);
-        void runTransfer(item);
+        enqueueItems([
+          {
+            id: crypto.randomUUID(),
+            createKey: crypto.randomUUID(),
+            completeKey: crypto.randomUUID(),
+            uploadId: null,
+            name: opened.name,
+            size: stat.size,
+            uploaded: 0,
+            state: 'queued',
+            orderId: opened.orderId,
+            fileId: opened.fileId,
+            visibility: opened.visibility,
+            source: 'local',
+            localPath: opened.localPath
+          }
+        ]);
       } catch (error) {
         reportError(error);
       }
     },
-    [reportError, runTransfer, showMessage]
+    [enqueueItems, reportError, showMessage]
   );
 
-  const handlePauseTransfer = useCallback((id: string) => {
-    pausedTransfersRef.current.add(id);
-  }, []);
+  const handlePauseTransfer = useCallback(
+    (id: string) => {
+      pausedTransfersRef.current.add(id);
+      abortControllersRef.current.get(id)?.abort();
+      updateTransfer(id, { state: 'paused', error: undefined });
+    },
+    [updateTransfer]
+  );
 
   const handleResumeTransfer = useCallback(
     (id: string) => {
-      const target = transfers.find((t) => t.id === id);
-      if (!target) return;
-      void runTransfer(target);
+      pausedTransfersRef.current.delete(id);
+      cancelledTransfersRef.current.delete(id);
+      updateTransfer(id, { state: 'queued', error: undefined });
+      pumpQueue();
     },
-    [transfers, runTransfer]
+    [pumpQueue, updateTransfer]
   );
 
   const handleCancelTransfer = useCallback(
     async (id: string) => {
       cancelledTransfersRef.current.add(id);
-      const target = transfers.find((t) => t.id === id);
+      pausedTransfersRef.current.delete(id);
+      abortControllersRef.current.get(id)?.abort();
+      abortControllersRef.current.delete(id);
+      const target = transfersRef.current.find((t) => t.id === id);
+      transfersRef.current = transfersRef.current.filter((t) => t.id !== id);
+      setTransfers(transfersRef.current);
+      if (activeTransferIdRef.current === id) {
+        activeTransferIdRef.current = null;
+      }
       if (target?.uploadId && target.state !== 'done') {
         try {
           await api.cancelUpload(target.uploadId);
         } catch {}
       }
-      setTransfers((prev) => prev.filter((t) => t.id !== id));
+      pumpQueue();
     },
-    [api, transfers]
+    [api, pumpQueue]
   );
 
   const handleDownloadAndOpen = useCallback(
     async (file: ApiFile, version: FileVersion, openInEditor: boolean) => {
       setBusy(true);
       try {
-        const bytes = await api.downloadFileVersion(file.id, version.id);
         if (window.daDesktop) {
-          const savedPath = await window.daDesktop.saveDownload(file.id, version.number, version.name, bytes);
-          const stat = await window.daDesktop.statFile(savedPath);
+          const downloaded = await window.daDesktop.downloadFile({
+            url: api.getDownloadUrl(file.id, version.id),
+            token: api.getToken(),
+            fileId: file.id,
+            versionNumber: version.number,
+            fileName: version.name,
+            expectedSha256: version.sha256
+          });
+          const stat = await window.daDesktop.statFile(downloaded.path);
           setOpenedFiles((prev) => ({
             ...prev,
             [file.id]: {
@@ -737,21 +978,21 @@ export default function App() {
               versionId: version.id,
               versionNumber: version.number,
               name: version.name,
-              localPath: savedPath,
+              localPath: downloaded.path,
               orderId: file.orderId,
               visibility: version.visibility,
               initialMtimeMs: stat.mtimeMs
             }
           }));
           if (openInEditor) {
-            await window.daDesktop.openFile(savedPath);
+            await window.daDesktop.openFile(downloaded.path);
             showMessage(`Файл «${version.name}» открыт в редакторе. После сохранения нажмите «Отправить новую версию».`, 'info');
           } else {
-            await window.daDesktop.revealFile(savedPath);
-            showMessage(`Файл «${version.name}» сохранён: ${savedPath}`, 'success');
+            await window.daDesktop.revealFile(downloaded.path);
+            showMessage(`Файл «${version.name}» сохранён: ${downloaded.path}`, 'success');
           }
         } else {
-          const blob = new Blob([new Uint8Array(bytes)], { type: version.mediaType || 'application/octet-stream' });
+          const blob = await api.downloadFileVersionBlob(file.id, version.id);
           const url = URL.createObjectURL(blob);
           const a = document.createElement('a');
           a.href = url;
@@ -1104,7 +1345,10 @@ export default function App() {
             onPause={handlePauseTransfer}
             onResume={handleResumeTransfer}
             onCancel={(id) => void handleCancelTransfer(id)}
-            onClearDone={() => setTransfers((prev) => prev.filter((t) => t.state !== 'done'))}
+            onClearDone={() => {
+              transfersRef.current = transfersRef.current.filter((t) => t.state !== 'done');
+              setTransfers(transfersRef.current);
+            }}
           />
 
           {section === 'orders' && (
@@ -1207,7 +1451,7 @@ export default function App() {
                         <td>
                           <span className="date">
                             <CalendarDays size={16} strokeWidth={1.75} />
-                            {formatDate(order.deadline)}
+                            {formatDate(order.deadlineDate || order.deadline)}
                           </span>
                         </td>
                         <td>{formatDateTime(order.updatedAt)}</td>
@@ -1229,17 +1473,28 @@ export default function App() {
                     {orders.length === 0 && (
                       <tr>
                         <td colSpan={5}>
-                          <div className="empty">
-                            <FolderOpen size={24} strokeWidth={1.75} />
-                            <b>{busy ? 'Загрузка…' : archiveFilter === 'archived' ? 'В архиве заказов нет' : 'Заказы не найдены'}</b>
-                            <span>
-                              {query
-                                ? 'Измените поисковый запрос.'
-                                : archiveFilter === 'archived'
-                                  ? 'Архивированные заказы появятся в этом разделе.'
-                                  : 'Создайте первый заказ или проверьте подключение к серверу.'}
-                            </span>
-                          </div>
+                          {ordersError ? (
+                            <div className="empty" role="alert">
+                              <AlertCircle size={24} strokeWidth={1.75} />
+                              <b>Не удалось загрузить заказы</b>
+                              <span>{ordersError}</span>
+                              <button type="button" className="btn secondary" onClick={() => void loadOrders()}>
+                                Повторить
+                              </button>
+                            </div>
+                          ) : (
+                            <div className="empty">
+                              <FolderOpen size={24} strokeWidth={1.75} />
+                              <b>{busy ? 'Загрузка…' : archiveFilter === 'archived' ? 'В архиве заказов нет' : 'Заказы не найдены'}</b>
+                              <span>
+                                {query
+                                  ? 'Измените поисковый запрос.'
+                                  : archiveFilter === 'archived'
+                                    ? 'Архивированные заказы появятся в этом разделе.'
+                                    : 'Создайте первый заказ или проверьте подключение к серверу.'}
+                              </span>
+                            </div>
+                          )}
                         </td>
                       </tr>
                     )}
@@ -1357,7 +1612,16 @@ export default function App() {
                 </div>
               )}
 
-              {files.length ? (
+              {filesError ? (
+                <div className="empty large" role="alert">
+                  <AlertCircle size={24} strokeWidth={1.75} />
+                  <b>Не удалось загрузить файлы</b>
+                  <span>{filesError}</span>
+                  <button type="button" className="btn secondary" onClick={() => void loadFiles()}>
+                    Повторить
+                  </button>
+                </div>
+              ) : files.length ? (
                 <div className="data-list">
                   {files.map((file) => {
                     const opened = openedFiles[file.id];
@@ -1535,7 +1799,16 @@ export default function App() {
                 </button>
               </div>
 
-              {incoming.length ? (
+              {incomingError ? (
+                <div className="empty large" role="alert">
+                  <AlertCircle size={24} strokeWidth={1.75} />
+                  <b>Не удалось загрузить входящие материалы</b>
+                  <span>{incomingError}</span>
+                  <button type="button" className="btn secondary" onClick={() => void loadIncoming()}>
+                    Повторить
+                  </button>
+                </div>
+              ) : incoming.length ? (
                 <div className="data-list">
                   {incoming.map((item) => {
                     const linkedFile = incomingFilesMap[item.fileId];
@@ -1633,7 +1906,16 @@ export default function App() {
                 </button>
               </div>
 
-              {audit.length ? (
+              {auditError ? (
+                <div className="empty large" role="alert">
+                  <AlertCircle size={24} strokeWidth={1.75} />
+                  <b>Не удалось загрузить журнал событий</b>
+                  <span>{auditError}</span>
+                  <button type="button" className="btn secondary" onClick={() => void loadAudit()}>
+                    Повторить
+                  </button>
+                </div>
+              ) : audit.length ? (
                 <div className="table-scroll">
                   <table>
                     <thead>
@@ -1717,8 +1999,15 @@ export default function App() {
                   type="button"
                   className="btn primary"
                   onClick={() => {
-                    applyServerAddress(server);
-                    void checkConnection(server);
+                    try {
+                      const { normalized, changed } = applyServerAddress(server);
+                      if (changed) {
+                        showMessage('Адрес сервера изменён. Сессия сброшена — выполните вход на новом сервере.', 'info');
+                      }
+                      void checkConnection(normalized);
+                    } catch (error) {
+                      reportError(error);
+                    }
                   }}
                   disabled={busy}
                 >
@@ -1781,24 +2070,7 @@ export default function App() {
             </div>
 
             <div className="field-col">
-              <label htmlFor="order-number">Номер заказа</label>
-              <input
-                id="order-number"
-                className={formErrors.number ? 'input-error' : ''}
-                value={form.number}
-                onChange={(e) => {
-                  setForm({ ...form, number: e.target.value });
-                  setFormErrors((prev) => ({ ...prev, number: '' }));
-                }}
-                placeholder="Присваивается сервером, если не указан"
-                maxLength={128}
-                aria-invalid={Boolean(formErrors.number)}
-              />
-              {formErrors.number && <span className="field-error">{formErrors.number}</span>}
-            </div>
-
-            <div className="field-col">
-              <label htmlFor="client-id">Клиент (UUID) *</label>
+              <label htmlFor="client-id">Клиент (UUID)</label>
               <input
                 id="client-id"
                 className={formErrors.clientId ? 'input-error' : ''}
@@ -1808,33 +2080,33 @@ export default function App() {
                   setFormErrors((prev) => ({ ...prev, clientId: '' }));
                 }}
                 aria-invalid={Boolean(formErrors.clientId)}
-                required
               />
               {formErrors.clientId && <span className="field-error">{formErrors.clientId}</span>}
             </div>
 
-            <div className="field-col">
-              <label htmlFor="workflow-id">Шаблон этапов *</label>
-              <select
-                id="workflow-id"
-                className={formErrors.workflowId ? 'input-error' : ''}
-                value={form.workflowId}
-                onChange={(e) => {
-                  setForm({ ...form, workflowId: e.target.value });
-                  setFormErrors((prev) => ({ ...prev, workflowId: '' }));
-                }}
-                aria-invalid={Boolean(formErrors.workflowId)}
-                required
-              >
-                <option value="">Выберите шаблон</option>
-                {activeWorkflows.map((w) => (
-                  <option value={w.id} key={w.id}>
-                    {w.name}
-                  </option>
-                ))}
-              </select>
-              {formErrors.workflowId && <span className="field-error">{formErrors.workflowId}</span>}
-            </div>
+            {hasPerm('orders.stages.manage') && (
+              <div className="field-col">
+                <label htmlFor="workflow-id">Шаблон этапов</label>
+                <select
+                  id="workflow-id"
+                  className={formErrors.workflowId ? 'input-error' : ''}
+                  value={form.workflowId}
+                  onChange={(e) => {
+                    setForm({ ...form, workflowId: e.target.value });
+                    setFormErrors((prev) => ({ ...prev, workflowId: '' }));
+                  }}
+                  aria-invalid={Boolean(formErrors.workflowId)}
+                >
+                  <option value="">Назначить позже</option>
+                  {activeWorkflows.map((w) => (
+                    <option value={w.id} key={w.id}>
+                      {w.name}
+                    </option>
+                  ))}
+                </select>
+                {formErrors.workflowId && <span className="field-error">{formErrors.workflowId}</span>}
+              </div>
+            )}
 
             <div className="field-col">
               <label htmlFor="order-source">Источник обращения</label>
@@ -1866,7 +2138,7 @@ export default function App() {
               <button type="button" className="btn secondary" onClick={() => setCreateOpen(false)}>
                 Отмена
               </button>
-              <button type="submit" className="btn primary" disabled={busy || !activeWorkflows.length}>
+              <button type="submit" className="btn primary" disabled={busy}>
                 <Plus size={16} strokeWidth={1.75} />
                 {busy ? 'Создание…' : 'Создать заказ'}
               </button>
@@ -1880,6 +2152,7 @@ export default function App() {
         api={api}
         order={selected}
         etag={selectedEtag}
+        workflows={workflows}
         permissions={permissions}
         openedFiles={openedFiles}
         onClose={() => setDetailOpen(false)}
