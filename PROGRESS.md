@@ -2,36 +2,61 @@
 
 ## План коммитов (MVP)
 
-1. [x] chore: skeleton + /health + /da/health + /da/migrate
-2. [ ] feat: db models + alembic + /da/migrate = alembic upgrade head
-3. [ ] feat: storage backend (local, под DA_FILES_ROOT)
-4. [ ] feat: uploads API (create / get / patch / delete / complete)
-5. [ ] feat: files API (list / get / delete / restore)
-6. [ ] feat: versions API (list / get / download / restore)
-7. [ ] feat: intake API
-8. [ ] feat: D mocks (auth/check + audit/events) + X-Service-Token
-9. [ ] feat: idempotency-key middleware
-10. [ ] feat: ETag / If-Match middleware
-11. [ ] feat: quota + reservation
-12. [ ] test: acceptance scenarios
+1. [x] chore(files): skeleton + /health + /da/health + /da/migrate
+2. [x] feat(files): api stubs — 16 endpoints, 501 Not Implemented
+3. [ ] feat(files): db models + alembic + real /da/migrate
+4. [ ] feat(files): storage backend (local, under DA_FILES_ROOT)
+5. [ ] feat(files): uploads API (create / get / patch / delete / complete)
+6. [ ] feat(files): files API (list / get / delete / restore)
+7. [ ] feat(files): versions API (list / get / download / restore)
+8. [ ] feat(files): intake API
+9. [ ] feat(files): D mocks (auth/check + audit/events) + X-Service-Token
+10. [ ] feat(files): idempotency-key middleware
+11. [ ] feat(files): ETag / If-Match middleware
+12. [ ] feat(files): quota + reservation
+13. [ ] test(files): acceptance scenarios
+
+## Статус API (модуль B)
+
+Все эндпоинты зарегистрированы, возвращают 501 Not Implemented.
+Контракт: `contracts/openapi.yaml` 0.5.0 — источник истины.
+
+| operationId | Method | Path |
+|---|---|---|
+| createUpload | POST | /api/v1/uploads |
+| getUpload | GET | /api/v1/uploads/{id} |
+| appendUpload | PATCH | /api/v1/uploads/{id} |
+| cancelUpload | DELETE | /api/v1/uploads/{id} |
+| completeUpload | POST | /api/v1/uploads/{id}/complete |
+| listFiles | GET | /api/v1/files |
+| getFile | GET | /api/v1/files/{id} |
+| deleteFile | DELETE | /api/v1/files/{id} |
+| listVersions | GET | /api/v1/files/{id}/versions |
+| getVersion | GET | /api/v1/files/{id}/versions/{versionId} |
+| downloadVersion | GET | /api/v1/files/{id}/versions/{versionId}/download |
+| restoreVersion | POST | /api/v1/files/{id}/versions/{versionId}/restore |
+| restoreFile | POST | /api/v1/files/{id}/restore |
+| listIntake | GET | /api/v1/intake |
+| getIntake | GET | /api/v1/intake/{id} |
+| assignIntake | PUT | /api/v1/intake/{id}/assignment |
 
 ## Принятые решения
 
 - Стек: Python 3.12, FastAPI, PostgreSQL, SQLAlchemy 2.0, Alembic.
-- Контракт: contracts/openapi.yaml 0.5.0.
+- Контракт: `contracts/openapi.yaml` 0.5.0.
 - Код модуля B: `files/`.
 - Сервис compose: `files`, порт 8080.
 - Healthcheck: `/da/health` → `GET http://127.0.0.1:8080/health`.
 - Migrate: `/da/migrate` (entrypoint сервиса `files-migrate`).
 - DB: da_files / schema da_files (миграции под da_files_migrate).
-- Storage: DA_FILES_ROOT=/data/files (bind с /mnt/storage/da/files).
-- Квота: DA_FILE_QUOTA_BYTES (default 30 GiB).
+- Storage: `DA_FILES_ROOT=/data/files` (bind с `/mnt/storage/da/files`).
+- Квота: `DA_FILE_QUOTA_BYTES` (default 30 GiB).
 - A и D — моки в dev/test.
-- Ветка разработки: develop.
+- Ветка разработки: `develop` через PR из `feature/files`.
+- Заглушки API возвращают 501 с телом `{code, message, correlationId}`.
 
 ## Открытые вопросы
 
-- Точный путь, по которому release-driver находит Dockerfile модуля.
-- components/schemas из openapi.yaml: Upload, UploadInput, UploadOffsetConflict,
+- Какой путь gateway использует для B (проверено: `/health` работает на `da.roften.ru/health`).
+- Схемы из `components.schemas`: Upload, UploadInput, UploadOffsetConflict,
   File, Version, Intake, Error, AccessCheck, DeferredUserAuditInput, AuditInput.
-- Точный заголовок для serviceAuth (X-Service-Token?) и какой токен использует B→D.
