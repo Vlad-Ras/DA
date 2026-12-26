@@ -1,4 +1,3 @@
-
 using Npgsql;
 
 var isHealthCommand = args.Length == 1 && args[0] == "health";
@@ -50,6 +49,7 @@ var connectionString = new NpgsqlConnectionStringBuilder
     Database = GetDatabaseSetting("DA_DB_NAME", "da"),
     Username = GetDatabaseSetting("DA_DB_USER", "da"),
     Password = GetDatabaseSetting("DA_DB_PASSWORD"),
+    SearchPath = GetDatabaseSetting("DA_DB_SCHEMA", "public"),
     Timeout = 3,
     CommandTimeout = 3
 }.ConnectionString;
@@ -61,6 +61,13 @@ builder.Services.AddSingleton<DatabaseHealthCheck>();
 builder.Services.AddSingleton<MigrationRunner>();
 
 var app = builder.Build();
+
+app.MapIdentityEndpoints();
+app.MapUserEndpoints();
+app.MapRoleEndpoints();
+app.MapAuditEndpoints();
+app.MapMailSettingsEndpoints();
+app.MapBackupEndpoints();
 
 // Режим проверки готовности контейнера.
 if (isHealthCommand)

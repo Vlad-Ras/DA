@@ -1,5 +1,4 @@
-﻿
-using System.Reflection;
+﻿using System.Reflection;
 using Npgsql;
 
 public sealed class MigrationRunner(
@@ -12,10 +11,29 @@ public sealed class MigrationRunner(
         await using var connection =
             await dataSource.OpenConnectionAsync(cancellationToken);
 
-        // Создаём собственную схему и журнал миграций.
+        // Схема должна быть заранее создана инфраструктурой
+        // и принадлежать роли da_admin_migrate.
         await using (var setup = new NpgsqlCommand("""
-            CREATE SCHEMA IF NOT EXISTS admin_security;
+            SELECT EXISTS (
+                SELECT 1
+                FROM information_schema.schemata
+                WHERE schema_name = 'admin_security'
+            );
+            """, connection))
+        {
+            var schemaExists =
+                (bool)(await setup.ExecuteScalarAsync(cancellationToken))!;
 
+            if (!schemaExists)
+            {
+                throw new InvalidOperationException(
+                    "Database schema 'admin_security' does not exist. " +
+                    "Run database role provisioning first.");
+            }
+        }
+
+        // Журнал миграций создаётся миграционной ролью.
+        await using (var setup = new NpgsqlCommand("""
             CREATE TABLE IF NOT EXISTS admin_security.schema_migrations (
                 name VARCHAR(255) PRIMARY KEY,
                 applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()

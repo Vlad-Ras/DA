@@ -16,13 +16,25 @@ x-app-env: &app-env
   DA_DB_HOST: db
   DA_DB_PORT: "5432"
   DA_DB_NAME: "${DA_DB_NAME:-da}"
-  DA_DB_USER: da
-  DA_DB_PASSWORD: "${DA_DB_PASSWORD:?set in private env}"
   DA_INTERNAL_TOKEN: "${DA_INTERNAL_TOKEN:?set in private env}"
   DA_AUTH_URL: http://admin-security:8080
   DA_CORE_URL: http://core-web:8080
   DA_FILES_URL: http://files:8080
   DA_PUBLIC_URL: "${DA_PUBLIC_URL:?set in private env}"
+x-migrate: &migrate
+  init: true
+  read_only: true
+  tmpfs: ["/tmp"]
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  cpus: 1
+  mem_limit: 2560m
+  memswap_limit: 2560m
+  entrypoint: ["/da/migrate"]
+x-migrate-env: &migrate-env
+  DA_DB_HOST: db
+  DA_DB_PORT: "5432"
+  DA_DB_NAME: "${DA_DB_NAME:-da}"
 services:
   db:
     image: "${DA_POSTGRES_IMAGE:?set in private env}"
@@ -31,6 +43,12 @@ services:
       POSTGRES_DB: da
       POSTGRES_USER: da
       POSTGRES_PASSWORD: "${DA_DB_PASSWORD:?set in private env}"
+      DA_CORE_DB_PASSWORD: "${DA_CORE_DB_PASSWORD:?set in private env}"
+      DA_CORE_MIGRATE_PASSWORD: "${DA_CORE_MIGRATE_PASSWORD:?set in private env}"
+      DA_FILES_DB_PASSWORD: "${DA_FILES_DB_PASSWORD:?set in private env}"
+      DA_FILES_MIGRATE_PASSWORD: "${DA_FILES_MIGRATE_PASSWORD:?set in private env}"
+      DA_ADMIN_DB_PASSWORD: "${DA_ADMIN_DB_PASSWORD:?set in private env}"
+      DA_ADMIN_MIGRATE_PASSWORD: "${DA_ADMIN_MIGRATE_PASSWORD:?set in private env}"
     volumes: [postgres-data:/var/lib/postgresql/data]
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U da -d da"]
@@ -42,7 +60,16 @@ services:
     <<: *app
     profiles: ["core-web"]
     image: "da/core-web:${DA_CORE_TAG:?release tag required}"
-    environment: *app-env
+    environment:
+      <<: *app-env
+      DA_A_TO_D_TOKEN: "${DA_A_TO_D_TOKEN:-}"
+      DA_D_TO_A_TOKEN: "${DA_D_TO_A_TOKEN:-}"
+      DA_A_TO_B_TOKEN: "${DA_A_TO_B_TOKEN:-}"
+      DA_B_TO_A_TOKEN: "${DA_B_TO_A_TOKEN:-}"
+      DA_ORGANIZATION_TIMEZONE: "${DA_ORGANIZATION_TIMEZONE:-Europe/Moscow}"
+      DA_DB_USER: da_core
+      DA_DB_SCHEMA: da_core
+      DA_DB_PASSWORD: "${DA_CORE_DB_PASSWORD:?set in private env}"
     mem_limit: 512m
   files:
     <<: *app
@@ -50,9 +77,19 @@ services:
     image: "da/files:${DA_FILES_TAG:?release tag required}"
     environment:
       <<: *app-env
+      DA_A_TO_B_TOKEN: "${DA_A_TO_B_TOKEN:-}"
+      DA_B_TO_A_TOKEN: "${DA_B_TO_A_TOKEN:-}"
+      DA_DB_USER: da_files
+      DA_DB_SCHEMA: da_files
+      DA_DB_PASSWORD: "${DA_FILES_DB_PASSWORD:?set in private env}"
       DA_FILES_ROOT: /data/files
       DA_FILE_QUOTA_BYTES: "${DA_FILE_QUOTA_BYTES:-32212254720}"
-    volumes: [file-data:/data/files]
+    volumes:
+      - type: bind
+        source: /mnt/storage/da/files
+        target: /data/files
+        bind:
+          create_host_path: false
     mem_limit: 512m
   admin-security:
     <<: *app
@@ -60,12 +97,53 @@ services:
     image: "da/admin-security:${DA_ADMIN_TAG:?release tag required}"
     environment:
       <<: *app-env
+      DA_A_TO_D_TOKEN: "${DA_A_TO_D_TOKEN:-}"
+      DA_D_TO_A_TOKEN: "${DA_D_TO_A_TOKEN:-}"
+      DA_DB_USER: da_admin
+      DA_DB_SCHEMA: admin_security
+      DA_DB_PASSWORD: "${DA_ADMIN_DB_PASSWORD:?set in private env}"
       DA_AUTH_SECRET: "${DA_AUTH_SECRET:?set in private env}"
       DA_BACKUP_ROOT: /data/backups
     volumes:
-      - backup-data:/data/backups
-      - file-data:/data/files:ro
+      - type: bind
+        source: /mnt/backups/da/files
+        target: /data/backups
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /mnt/storage/da/files
+        target: /data/files
+        read_only: true
+        bind:
+          create_host_path: false
     mem_limit: 512m
+  core-web-migrate:
+    <<: *migrate
+    profiles: ["core-web"]
+    image: "da/core-web:${DA_CORE_TAG:?release tag required}"
+    environment:
+      <<: *migrate-env
+      DA_DB_USER: da_core_migrate
+      DA_DB_SCHEMA: da_core
+      DA_DB_PASSWORD: "${DA_CORE_MIGRATE_PASSWORD:?set in private env}"
+  files-migrate:
+    <<: *migrate
+    profiles: ["files"]
+    image: "da/files:${DA_FILES_TAG:?release tag required}"
+    environment:
+      <<: *migrate-env
+      DA_DB_USER: da_files_migrate
+      DA_DB_SCHEMA: da_files
+      DA_DB_PASSWORD: "${DA_FILES_MIGRATE_PASSWORD:?set in private env}"
+  admin-security-migrate:
+    <<: *migrate
+    profiles: ["admin-security"]
+    image: "da/admin-security:${DA_ADMIN_TAG:?release tag required}"
+    environment:
+      <<: *migrate-env
+      DA_DB_USER: da_admin_migrate
+      DA_DB_SCHEMA: admin_security
+      DA_DB_PASSWORD: "${DA_ADMIN_MIGRATE_PASSWORD:?set in private env}"
   gateway:
     image: "${DA_NGINX_IMAGE:?set in private env}"
     restart: unless-stopped
@@ -74,5 +152,3 @@ services:
     mem_limit: 128m
 volumes:
   postgres-data:
-  file-data:
-  backup-data:

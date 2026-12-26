@@ -1,0 +1,276 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+umask 077
+
+: "${DA_STATE:?DA_STATE is required}"
+: "${DA_SECRETS:?DA_SECRETS is required}"
+: "${DA_RELEASE_DRIVER:?DA_RELEASE_DRIVER is required}"
+: "${DA_BUILDER:?DA_BUILDER is required}"
+: "${DOCKER_HOST:?DOCKER_HOST is required}"
+
+[[ "$DA_BUILDER" == "da-bounded" ]] ||
+  { echo "Unexpected builder" >&2; exit 1; }
+
+[[ "$DOCKER_HOST" == "unix:///run/user/$(id -u)/docker.sock" ]] ||
+  { echo "Unexpected Docker host" >&2; exit 1; }
+
+DB_DIR=/mnt/backups/da/postgresql
+FILES_DIR=/mnt/backups/da/files
+SOURCE_DIR=/mnt/storage/da/files
+WORKER_ID="backup-operator-$(id -u)-$$"
+
+fail() { echo "Backup failed: $*" >&2; exit 1; }
+
+check_private_file() {
+  local mode owner
+  [[ -f "$1" ]] || fail "Missing file: $1"
+  owner=$(stat -c %u "$1")
+  [[ "$owner" == "$(id -u)" ]] || fail "Wrong file owner: $1"
+  mode=$(stat -c %a "$1")
+  (( (8#$mode & 077) == 0 )) || fail "Unsafe file permissions: $1"
+}
+
+check_mount() {
+  local actual
+  [[ -d "$1" ]] || fail "Missing directory: $1"
+  actual=$(findmnt -n -o TARGET --target "$1") ||
+    fail "Cannot identify filesystem: $1"
+  [[ "$actual" == "$2" ]] || fail "$1 is not on $2"
+}
+
+for command in docker flock findmnt mountpoint sha256sum tar curl stat id date cut sync; do
+  command -v "$command" >/dev/null 2>&1 || fail "Missing command: $command"
+done
+
+check_private_file "$DA_SECRETS"
+[[ -x "$DA_RELEASE_DRIVER" ]] || fail "Release driver is not executable"
+
+mountpoint -q /mnt/backups || fail "Backup disk is not mounted"
+mountpoint -q /mnt/storage || fail "Storage disk is not mounted"
+
+check_mount "$DB_DIR" /mnt/backups
+check_mount "$FILES_DIR" /mnt/backups
+check_mount "$SOURCE_DIR" /mnt/storage
+
+[[ -w "$DB_DIR" && -w "$FILES_DIR" ]] ||
+  fail "Backup directories are not writable"
+[[ -r "$SOURCE_DIR" && -x "$SOURCE_DIR" ]] ||
+  fail "Source files are not accessible"
+
+sha=$(cat "$DA_STATE/current" 2>/dev/null || true)
+[[ "$sha" =~ ^[0-9a-f]{40}$ ]] || fail "No valid active release"
+
+release="$DA_STATE/releases/$sha"
+tags="$DA_STATE/tags/$sha.env"
+
+[[ -d "$release" ]] || fail "Active release directory is missing"
+check_private_file "$tags"
+
+export DOCKER_HOST
+
+compose=(
+  docker compose
+  -p da
+  --project-directory "$release/deploy"
+  --env-file "$DA_SECRETS"
+  --env-file "$tags"
+  -f "$release/deploy/compose.yaml"
+)
+
+"${compose[@]}" config -q || fail "Compose configuration is invalid"
+
+# SQL выполняется внутри PostgreSQL-контейнера.
+db_sql() {
+  "${compose[@]}" exec -T db \
+    psql -X -qAt -v ON_ERROR_STOP=1 -U da -d da
+}
+
+mkdir -p "$DA_STATE"
+exec 9>"$DA_STATE/deploy.lock"
+flock -n 9 || fail "Deployment or another backup is running"
+
+"$DA_RELEASE_DRIVER" health "$release" "$sha" ||
+  fail "Active release is not healthy"
+
+# Атомарно забираем одно ожидающее задание.
+# Задания с просроченной арендой также могут быть подобраны повторно.
+job_id=$(
+  db_sql <<SQL
+WITH candidate AS (
+    SELECT id
+    FROM admin_security.backups
+    WHERE (
+        state = 'pending'
+        AND available_at <= NOW()
+    ) OR (
+        state = 'running'
+        AND lease_expires_at < NOW()
+    )
+    ORDER BY available_at, created_at
+    FOR UPDATE SKIP LOCKED
+    LIMIT 1
+)
+UPDATE admin_security.backups AS b
+SET state = 'running',
+    worker_id = '$WORKER_ID',
+    attempts = b.attempts + 1,
+    started_at = COALESCE(b.started_at, NOW()),
+    lease_expires_at = NOW() + INTERVAL '48 hours',
+    updated_at = NOW(),
+    version = b.version + 1
+FROM candidate
+WHERE b.id = candidate.id
+RETURNING b.id;
+SQL
+)
+
+if [[ -z "$job_id" ]]; then
+  echo "No pending backup jobs."
+  exit 0
+fi
+
+[[ "$job_id" =~ ^[0-9a-fA-F-]{36}$ ]] ||
+  fail "Operator received an invalid backup job ID"
+
+echo "Processing backup job: $job_id"
+
+backup_id="$job_id"
+db_name="da-$backup_id.dump"
+files_name="da-$backup_id.tar.gz"
+manifest_name="da-$backup_id.manifest"
+
+db_tmp="$DB_DIR/.$db_name.tmp"
+files_tmp="$FILES_DIR/.$files_name.tmp"
+manifest_tmp="$DB_DIR/.$manifest_name.tmp"
+
+db_final="$DB_DIR/$db_name"
+files_final="$FILES_DIR/$files_name"
+manifest_final="$DB_DIR/$manifest_name"
+
+stopped=0
+artifacts_published=0
+job_completed=0
+
+mark_failed() {
+  db_sql <<SQL
+UPDATE admin_security.backups
+SET state = 'failed',
+    integrity = 'unknown',
+    failure_code = 'operator_failed',
+    completed_at = NOW(),
+    lease_expires_at = NULL,
+    worker_id = NULL,
+    updated_at = NOW(),
+    version = version + 1
+WHERE id = '$backup_id'
+  AND state = 'running'
+  AND worker_id = '$WORKER_ID';
+SQL
+}
+
+cleanup() {
+  local rc=$?
+  trap - EXIT
+
+  rm -f "$db_tmp" "$files_tmp" "$manifest_tmp"
+
+  if (( ! artifacts_published )); then
+    rm -f "$db_final" "$files_final" "$manifest_final"
+  fi
+
+  if (( ! job_completed )); then
+    echo "Marking backup job as failed..." >&2
+    mark_failed || {
+      echo "CRITICAL: could not update failed backup job status" >&2
+      rc=1
+    }
+  fi
+
+  if (( stopped )); then
+    echo "Restarting application services..." >&2
+
+    if "$DA_RELEASE_DRIVER" rollback "$release" "$sha"; then
+      if ! "$DA_RELEASE_DRIVER" health "$release" "$sha"; then
+        echo "CRITICAL: application health check failed after restart" >&2
+        rc=1
+      fi
+    else
+      echo "CRITICAL: application restart failed" >&2
+      rc=1
+    fi
+  fi
+
+  exit "$rc"
+}
+trap cleanup EXIT
+
+echo "Stopping application services for a consistent snapshot..."
+stopped=1
+"$DA_RELEASE_DRIVER" stop "$release" "$sha"
+
+echo "Creating PostgreSQL dump..."
+"${compose[@]}" exec -T db pg_dump -Fc -U da -d da > "$db_tmp"
+
+[[ -s "$db_tmp" ]] || fail "Database dump is empty"
+
+"${compose[@]}" exec -T db pg_restore -l < "$db_tmp" >/dev/null
+
+echo "Creating files archive..."
+tar --one-file-system -czf "$files_tmp" \
+  -C /mnt/storage/da files
+
+[[ -s "$files_tmp" ]] || fail "Files archive is empty"
+tar -tzf "$files_tmp" >/dev/null
+
+db_hash=$(sha256sum "$db_tmp" | cut -d' ' -f1)
+files_hash=$(sha256sum "$files_tmp" | cut -d' ' -f1)
+created_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+
+mv "$db_tmp" "$db_final"
+mv "$files_tmp" "$files_final"
+
+{
+  printf 'backup_id=%s\n' "$backup_id"
+  printf 'created_at=%s\n' "$created_at"
+  printf 'release_sha=%s\n' "$sha"
+  printf 'database_file=%s\n' "$db_name"
+  printf 'database_sha256=%s\n' "$db_hash"
+  printf 'files_file=%s\n' "$files_name"
+  printf 'files_sha256=%s\n' "$files_hash"
+} > "$manifest_tmp"
+
+mv "$manifest_tmp" "$manifest_final"
+sync
+artifacts_published=1
+
+manifest_hash=$(sha256sum "$manifest_final" | cut -d' ' -f1)
+backup_size=$(( $(stat -c %s "$db_final") + $(stat -c %s "$files_final") ))
+
+# Complete the job only while it is still owned by this worker.
+updated_id=$(
+  db_sql <<SQL
+UPDATE admin_security.backups
+SET state = 'complete',
+    integrity = 'valid',
+    size = $backup_size,
+    manifest_hash = decode('$manifest_hash', 'hex'),
+    completed_at = NOW(),
+    lease_expires_at = NULL,
+    worker_id = NULL,
+    failure_code = NULL,
+    updated_at = NOW(),
+    version = version + 1
+WHERE id = '$backup_id'
+  AND state = 'running'
+  AND worker_id = '$WORKER_ID'
+RETURNING id;
+SQL
+)
+
+[[ "$updated_id" == "$backup_id" ]] ||
+  fail "Backup job ownership was lost before completion"
+
+job_completed=1
+
+echo "Backup completed: $backup_id"
+echo "Manifest: $manifest_final"
