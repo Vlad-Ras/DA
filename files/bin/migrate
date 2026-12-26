@@ -1,0 +1,10 @@
+#!/usr/bin/env python3
+"""Миграции схемы da_files.
+
+В коммите #1 — заглушка (Alembic появится в коммите #2).
+Compose запускает это как entrypoint сервиса `files-migrate` под ролью da_files_migrate.
+"""
+import sys
+
+print("migrate: no-op (alembic upgrade head появится в коммите #2)")
+sys.exit(0)
