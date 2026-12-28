@@ -21,16 +21,6 @@ def _not_implemented(request: Request) -> JSONResponse:
         request, "NOT_IMPLEMENTED", "Endpoint is not implemented yet", 501
     )
 
-@router.patch("/uploads/{id}")
-async def append_upload(id: str, request: Request):
-    return _not_implemented(request)
-
-
-@router.post("/uploads/{id}/complete")
-async def complete_upload(id: str, request: Request):
-    return _not_implemented(request)
-
-
 @router.get("/files")
 async def list_files(request: Request):
     return _not_implemented(request)

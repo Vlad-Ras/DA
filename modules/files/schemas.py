@@ -50,3 +50,12 @@ class Error(BaseModel):
     message: str
     requestId: UUID
     details: list[ErrorDetail] | None = None
+
+# UploadOffsetConflict (409 при неверном Upload-Offset)
+class UploadOffsetConflict(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    code: Literal["UPLOAD_OFFSET_MISMATCH"]
+    message: str
+    requestId: UUID
+    offset: int = Field(ge=0, le=5_000_000_000)
