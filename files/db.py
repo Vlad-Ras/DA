@@ -1,3 +1,5 @@
+from urllib.parse import quote_plus
+
 from sqlalchemy import MetaData, create_engine
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
 
@@ -12,7 +14,7 @@ class Base(DeclarativeBase):
 
 def _build_url(user: str, password: str) -> str:
     return (
-        f"postgresql+psycopg://{user}:{password}"
+        f"postgresql+psycopg://{quote_plus(user)}:{quote_plus(password)}"
         f"@{settings.da_db_host}:{settings.da_db_port}/{settings.da_db_name}"
     )
 

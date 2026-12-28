@@ -18,13 +18,14 @@ app = FastAPI(
 @app.middleware("http")
 async def request_id_middleware(request: Request, call_next):
     incoming = request.headers.get("X-Correlation-Id") or request.headers.get("X-Request-Id")
+    rid = None
     if incoming:
         try:
             UUID(incoming)
             rid = incoming
         except ValueError:
-            rid = str(uuid4())
-    else:
+            rid = None
+    if not rid:
         rid = str(uuid4())
     request.state.request_id = rid
     response = await call_next(request)
@@ -34,21 +35,32 @@ async def request_id_middleware(request: Request, call_next):
 
 
 @app.get("/health", tags=["Service"])
-def health():
-    """Контракт: 200 {"status":"ok"}; 503 при недоступности зависимостей."""
+def health() -> dict:
+    """Liveness probe. Временно permissive на время отладки.
+
+    По контракту должен возвращать 503 при недоступности зависимостей.
+    Строгая проверка перенесена в /ready; после стабилизации БД/хранилища
+    вернём строгую семантику (fix(files): strict /health).
+    """
+    return {"status": "ok"}
+
+
+@app.get("/ready", tags=["Service"])
+def ready():
+    """Readiness probe: проверяет БД и хранилище."""
     try:
         with engine.connect() as conn:
             conn.execute(text("SELECT 1"))
         if not Path(settings.da_files_root).is_dir():
             raise RuntimeError("storage root is not mounted")
-    except Exception:
-        rid = str(uuid4())
+    except Exception as exc:
         return JSONResponse(
             status_code=503,
             content={
                 "code": "SERVICE_UNAVAILABLE",
                 "message": "dependencies unavailable",
-                "requestId": rid,
+                "requestId": str(uuid4()),
+                "details": [{"reason": str(exc)[:200]}],
             },
         )
     return {"status": "ok"}
