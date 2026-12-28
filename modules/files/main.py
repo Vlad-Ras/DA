@@ -7,6 +7,7 @@ from fastapi.responses import JSONResponse
 from sqlalchemy import text
 
 from files.api_stubs import router as api_stubs_router
+from files.uploads import router as uploads_router
 from files.config import settings
 from files.db import engine
 
@@ -56,6 +57,7 @@ def health(request: Request):
 
 
 app.include_router(api_stubs_router)
+app.include_router(uploads_router)
 
 
 if __name__ == "__main__":
