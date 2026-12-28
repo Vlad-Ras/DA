@@ -4,7 +4,7 @@
 
 1. [x] chore(files): skeleton + /health + /da/health + /da/migrate
 2. [x] feat(files): api stubs — 16 endpoints, 501 Not Implemented
-3. [ ] feat(files): db models + alembic + real /da/migrate
+3. [x] feat(files): db models + alembic + real /da/migrate + /health checks DB+storage
 4. [ ] feat(files): storage backend (local, under DA_FILES_ROOT)
 5. [ ] feat(files): uploads API (create / get / patch / delete / complete)
 6. [ ] feat(files): files API (list / get / delete / restore)
@@ -54,6 +54,11 @@
 - A и D — моки в dev/test.
 - Ветка разработки: `develop` через PR из `feature/files`.
 - Заглушки API возвращают 501 с телом `{code, message, correlationId}`.
+- `Error.requestId` (uuid), не `correlationId`. Заголовки `X-Correlation-Id` / `X-Request-Id` тоже отдаём.
+- `Upload.state`: pending | complete | cancelled | failed (по контракту).
+- `Version.name`, `mediaType`, `source`, nullable `authorId` — по контракту.
+- `File.revision` (ETag) в JSON не выводится; `File.deleted` = `state != 'active'`.
+- `audit_outbox` заведён в схеме (задел под B-16).
 
 ## Открытые вопросы
 

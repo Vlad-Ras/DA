@@ -4,19 +4,24 @@ from fastapi.responses import JSONResponse
 router = APIRouter(prefix="/api/v1", tags=["B"])
 
 
-def _not_implemented(request: Request) -> JSONResponse:
-    cid = getattr(request.state, "correlation_id", None)
+def _error_response(request: Request, code: str, message: str, status: int) -> JSONResponse:
+    request_id = getattr(request.state, "request_id", None)
     return JSONResponse(
-        status_code=501,
+        status_code=status,
         content={
-            "code": "NOT_IMPLEMENTED",
-            "message": "Endpoint is not implemented yet",
-            "correlationId": cid,
+            "code": code,
+            "message": message,
+            "requestId": request_id,
         },
     )
 
 
-# ---- uploads ----
+def _not_implemented(request: Request) -> JSONResponse:
+    return _error_response(
+        request, "NOT_IMPLEMENTED", "Endpoint is not implemented yet", 501
+    )
+
+
 @router.post("/uploads")
 async def create_upload(request: Request):
     return _not_implemented(request)
@@ -42,7 +47,6 @@ async def complete_upload(id: str, request: Request):
     return _not_implemented(request)
 
 
-# ---- files ----
 @router.get("/files")
 async def list_files(request: Request):
     return _not_implemented(request)
@@ -83,7 +87,6 @@ async def restore_file(id: str, request: Request):
     return _not_implemented(request)
 
 
-# ---- intake ----
 @router.get("/intake")
 async def list_intake(request: Request):
     return _not_implemented(request)

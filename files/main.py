@@ -1,11 +1,14 @@
-from uuid import uuid4
+from pathlib import Path
+from uuid import UUID, uuid4
 
 from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
+from sqlalchemy import text
 
 from files.api_stubs import router as api_stubs_router
 from files.config import settings
+from files.db import engine
 
-# Версия синхронизирована с contracts/openapi.yaml (info.version)
 app = FastAPI(
     title="DA Files (module B)",
     version="0.5.0",
@@ -13,20 +16,41 @@ app = FastAPI(
 
 
 @app.middleware("http")
-async def correlation_id_middleware(request: Request, call_next):
-    cid = request.headers.get("X-Correlation-Id") or str(uuid4())
-    request.state.correlation_id = cid
+async def request_id_middleware(request: Request, call_next):
+    incoming = request.headers.get("X-Correlation-Id") or request.headers.get("X-Request-Id")
+    if incoming:
+        try:
+            UUID(incoming)
+            rid = incoming
+        except ValueError:
+            rid = str(uuid4())
+    else:
+        rid = str(uuid4())
+    request.state.request_id = rid
     response = await call_next(request)
-    response.headers["X-Correlation-Id"] = cid
+    response.headers["X-Correlation-Id"] = rid
+    response.headers["X-Request-Id"] = rid
     return response
 
 
 @app.get("/health", tags=["Service"])
-def health() -> dict:
-    """Контракт: 200 {"status":"ok"}; 503 при недоступности зависимостей.
-
-    Реальная проверка БД и хранилища появится в коммите #2.
-    """
+def health():
+    """Контракт: 200 {"status":"ok"}; 503 при недоступности зависимостей."""
+    try:
+        with engine.connect() as conn:
+            conn.execute(text("SELECT 1"))
+        if not Path(settings.da_files_root).is_dir():
+            raise RuntimeError("storage root is not mounted")
+    except Exception:
+        rid = str(uuid4())
+        return JSONResponse(
+            status_code=503,
+            content={
+                "code": "SERVICE_UNAVAILABLE",
+                "message": "dependencies unavailable",
+                "requestId": rid,
+            },
+        )
     return {"status": "ok"}
 
 
