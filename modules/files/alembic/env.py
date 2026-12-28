@@ -2,9 +2,9 @@ import os
 from logging.config import fileConfig
 
 from alembic import context
-from sqlalchemy import engine_from_config, pool
+from sqlalchemy import create_engine, pool
 
-from files.db import Base
+from files.db import Base, build_url
 from files.models import AuditOutbox, File, FileVersion, UploadSession  # noqa: F401
 
 config = context.config
@@ -12,12 +12,7 @@ config = context.config
 if config.config_file_name is not None:
     fileConfig(config.config_file_name)
 
-db_url = (
-    f"postgresql+psycopg://{os.environ['DA_DB_USER']}:{os.environ['DA_DB_PASSWORD']}"
-    f"@{os.environ.get('DA_DB_HOST', 'db')}:{os.environ.get('DA_DB_PORT', '5432')}"
-    f"/{os.environ.get('DA_DB_NAME', 'da')}"
-)
-config.set_main_option("sqlalchemy.url", db_url)
+db_url = build_url(os.environ["DA_DB_USER"], os.environ["DA_DB_PASSWORD"])
 
 schema = os.environ.get("DA_DB_SCHEMA", "da_files")
 config.set_main_option("version_table_schema", schema)
@@ -27,7 +22,7 @@ target_metadata = Base.metadata
 
 def run_migrations_offline() -> None:
     context.configure(
-        url=config.get_main_option("sqlalchemy.url"),
+        url=db_url,
         target_metadata=target_metadata,
         literal_binds=True,
         dialect_opts={"paramstyle": "named"},
@@ -38,9 +33,8 @@ def run_migrations_offline() -> None:
 
 
 def run_migrations_online() -> None:
-    connectable = engine_from_config(
-        config.get_section(config.config_ini_section, {}),
-        prefix="sqlalchemy.",
+    connectable = create_engine(
+        db_url,
         poolclass=pool.NullPool,
     )
     with connectable.connect() as connection:

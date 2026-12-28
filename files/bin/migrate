@@ -1,7 +1,0 @@
-#!/usr/bin/env python3
-"""Run alembic upgrade head. Запускается как /da/migrate (entrypoint files-migrate)."""
-import os
-import sys
-
-os.chdir("/app")
-os.execvp("alembic", ["alembic", "-c", "files/alembic.ini", "upgrade", "head"])

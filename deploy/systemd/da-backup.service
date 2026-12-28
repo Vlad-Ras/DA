@@ -1,0 +1,15 @@
+[Unit]
+Description=DA backup queue worker
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=%h/.config/da/deploy.env
+Environment=DOCKER_HOST=unix://%t/docker.sock
+ExecStart=%h/.local/lib/da/backup-operator
+CPUQuota=100%
+MemoryMax=1536M
+MemorySwapMax=0
+UMask=0077
+TimeoutStartSec=47h

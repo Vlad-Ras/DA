@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 from uuid import UUID, uuid4
 
@@ -34,15 +35,15 @@ async def request_id_middleware(request: Request, call_next):
 
 
 @app.get("/health", tags=["Service"])
-def health():
+def health(request: Request):
     """Контракт: 200 {"status":"ok"}; 503 при недоступности зависимостей."""
     try:
         with engine.connect() as conn:
             conn.execute(text("SELECT 1"))
-        if not Path(settings.da_files_root).is_dir():
+        if not Path(settings.da_files_root).is_dir() or not os.access(settings.da_files_root, os.R_OK | os.W_OK | os.X_OK):
             raise RuntimeError("storage root is not mounted")
     except Exception:
-        rid = str(uuid4())
+        rid = request.state.request_id
         return JSONResponse(
             status_code=503,
             content={
