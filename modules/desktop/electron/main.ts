@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, ipcMain, Menu, safeStorage, shell, type IpcMainInvokeEvent } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, Menu, safeStorage, session, shell, type IpcMainInvokeEvent } from 'electron';
 import { createHash } from 'node:crypto';
 import {
   createReadStream,
@@ -20,10 +20,19 @@ import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 
 const MAX_DOWNLOAD_BYTES = 5 * 1024 * 1024 * 1024;
-let win: BrowserWindow | null = null;
-let reloadAttempts = 0;
-const allowedReadPaths = new Set<string>();
-const allowedOpenPaths = new Set<string>();
+const DOWNLOAD_IDLE_TIMEOUT_MS = 60000;
+const DOWNLOAD_MAX_RETRIES = 3;
+const ALLOWED_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD']);
+const ALLOWED_API_PREFIXES = [
+  '/api/v1/auth',
+  '/api/v1/orders',
+  '/api/v1/workflows',
+  '/api/v1/uploads',
+  '/api/v1/files',
+  '/api/v1/intake',
+  '/api/v1/audit'
+];
+const BLOCKED_DEBUG_FLAGS = ['--inspect', '--inspect-brk', '--remote-debugging-port', '--remote-debugging-pipe'];
 const BLOCKED_OPEN_EXTS = new Set([
   '.exe',
   '.bat',
@@ -45,6 +54,19 @@ const BLOCKED_OPEN_EXTS = new Set([
   '.reg',
   '.dll'
 ]);
+
+if (
+  app.isPackaged &&
+  process.argv.some((arg) => BLOCKED_DEBUG_FLAGS.some((flag) => arg === flag || arg.startsWith(`${flag}=`)))
+) {
+  app.exit(1);
+}
+
+let win: BrowserWindow | null = null;
+let reloadAttempts = 0;
+const allowedReadPaths = new Set<string>();
+const allowedOpenPaths = new Set<string>();
+const activeApiRequests = new Map<string, AbortController>();
 
 function downloadsRoot(): string {
   const dir = resolve(join(app.getPath('userData'), 'downloads'));
@@ -76,16 +98,42 @@ function isLocalHostname(hostname: string): boolean {
   return false;
 }
 
-function validateDownloadUrl(rawUrl: string): string {
+function validateRemoteUrl(rawUrl: string): string {
   let parsed: URL;
   try {
     parsed = new URL(rawUrl);
   } catch {
-    throw new Error('Некорректный адрес загрузки файла.');
+    throw new Error('Некорректный адрес сервера.');
   }
-  if (parsed.protocol === 'https:') return parsed.toString();
-  if (parsed.protocol === 'http:' && isLocalHostname(parsed.hostname)) return parsed.toString();
-  throw new Error('Для удалённого сервера требуется защищённое соединение HTTPS.');
+  const allowedScheme = parsed.protocol === 'https:' || (parsed.protocol === 'http:' && isLocalHostname(parsed.hostname));
+  if (!allowedScheme) {
+    throw new Error('Для удалённого сервера требуется защищённое соединение HTTPS.');
+  }
+  const decodedPath = decodeURIComponent(parsed.pathname);
+  if (decodedPath.includes('..') || /\/\.env|\/\.git|\/admin|\/internal\//i.test(decodedPath)) {
+    throw new Error('Доступ к указанному маршруту запрещён политикой безопасности.');
+  }
+  const isHealth = decodedPath === '/health';
+  const isAllowedApi = ALLOWED_API_PREFIXES.some(
+    (prefix) => decodedPath === prefix || decodedPath.startsWith(`${prefix}/`)
+  );
+  if (!isHealth && !isAllowedApi) {
+    throw new Error('Запрос к неразрешённому маршруту API заблокирован.');
+  }
+  return parsed.toString();
+}
+
+function getTrustedDevUrl(): string | null {
+  if (app.isPackaged) return null;
+  const devUrl = process.env.VITE_DEV_SERVER_URL;
+  if (!devUrl) return null;
+  try {
+    const parsed = new URL(devUrl);
+    if (parsed.protocol === 'http:' && (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')) {
+      return parsed.toString();
+    }
+  } catch {}
+  return null;
 }
 
 function assertTrustedSender(event: IpcMainInvokeEvent): void {
@@ -126,15 +174,25 @@ function validateAllowedOpenPath(filePath: string): string {
 }
 
 function sanitizeName(name: string): string {
-  return basename(name).replace(/[<>:"/\\|?*\x00-\x1F]/g, '_') || 'file';
+  return basename(name).replace(/[<>:"/\\|?*\x00-\x1F]/g, '_').replace(/^\.+/, '') || 'file';
 }
 
 function sessionFilePath(): string {
   return resolve(join(app.getPath('userData'), 'session.bin'));
 }
 
+function hashFileStream(filePath: string): Promise<string> {
+  return new Promise((res, rej) => {
+    const hash = createHash('sha256');
+    const stream = createReadStream(filePath);
+    stream.on('data', (chunk) => hash.update(chunk));
+    stream.on('end', () => res(hash.digest('hex')));
+    stream.on('error', rej);
+  });
+}
+
 function isAllowedNavigation(targetUrl: string): boolean {
-  const devUrl = process.env.VITE_DEV_SERVER_URL;
+  const devUrl = getTrustedDevUrl();
   if (devUrl) {
     try {
       return new URL(targetUrl).origin === new URL(devUrl).origin;
@@ -154,8 +212,9 @@ function isAllowedNavigation(targetUrl: string): boolean {
 }
 
 function loadAppEntry(target: BrowserWindow) {
-  if (process.env.VITE_DEV_SERVER_URL) {
-    void target.loadURL(process.env.VITE_DEV_SERVER_URL);
+  const devUrl = getTrustedDevUrl();
+  if (devUrl) {
+    void target.loadURL(devUrl);
   } else {
     void target.loadFile(join(__dirname, '../dist/index.html'));
   }
@@ -163,6 +222,9 @@ function loadAppEntry(target: BrowserWindow) {
 
 function createWindow() {
   Menu.setApplicationMenu(null);
+  session.defaultSession.setPermissionRequestHandler((_webContents, _permission, callback) => {
+    callback(false);
+  });
   win = new BrowserWindow({
     width: 1440,
     height: 900,
@@ -176,13 +238,22 @@ function createWindow() {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
-      devTools: false
+      devTools: false,
+      webviewTag: false
     }
   });
   win.removeMenu();
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  win.webContents.on('will-attach-webview', (event) => {
+    event.preventDefault();
+  });
   win.webContents.on('will-navigate', (event, targetUrl) => {
     if (!isAllowedNavigation(targetUrl)) {
+      event.preventDefault();
+    }
+  });
+  win.webContents.on('context-menu', (event, params) => {
+    if (!params.isEditable && !params.selectionText) {
       event.preventDefault();
     }
   });
@@ -201,7 +272,7 @@ function createWindow() {
     const ctrlOrMeta = input.control || input.meta;
     const isDevToolsShortcut =
       key === 'f12' ||
-      (ctrlOrMeta && input.shift && (key === 'i' || key === 'j' || key === 'c')) ||
+      (ctrlOrMeta && input.shift && (key === 'i' || key === 'j' || key === 'c' || key === 'k')) ||
       (ctrlOrMeta && input.alt && key === 'i') ||
       (ctrlOrMeta && key === 'u');
     if (isDevToolsShortcut) {
@@ -214,6 +285,94 @@ function createWindow() {
   win.once('ready-to-show', () => win?.show());
   loadAppEntry(win);
 }
+
+ipcMain.handle(
+  'da:api-request',
+  async (
+    event,
+    req: {
+      requestId: string;
+      url: string;
+      method: string;
+      headers: Record<string, string>;
+      bodyText?: string;
+      bodyBytes?: Uint8Array;
+      timeoutMs?: number;
+    }
+  ) => {
+    assertTrustedSender(event);
+    const safeUrl = validateRemoteUrl(req.url);
+    const method = String(req.method || 'GET').toUpperCase();
+    if (!ALLOWED_METHODS.has(method)) {
+      throw new Error('Недопустимый HTTP-метод.');
+    }
+    const controller = new AbortController();
+    const reqId = typeof req.requestId === 'string' && req.requestId ? req.requestId : `${Date.now()}`;
+    activeApiRequests.set(reqId, controller);
+    const timeoutMs =
+      typeof req.timeoutMs === 'number' && Number.isFinite(req.timeoutMs) && req.timeoutMs > 0
+        ? Math.min(req.timeoutMs, 300000)
+        : 30000;
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, timeoutMs);
+
+    try {
+      const headers: Record<string, string> = {};
+      if (req.headers && typeof req.headers === 'object') {
+        for (const [k, v] of Object.entries(req.headers)) {
+          if (typeof v === 'string') headers[k] = v;
+        }
+      }
+      const body =
+        req.bodyBytes instanceof Uint8Array
+          ? Buffer.from(req.bodyBytes)
+          : typeof req.bodyText === 'string'
+            ? req.bodyText
+            : undefined;
+      const response = await fetch(safeUrl, {
+        method,
+        headers,
+        body,
+        redirect: 'error',
+        signal: controller.signal
+      });
+      const outHeaders: Record<string, string> = {};
+      response.headers.forEach((value, key) => {
+        outHeaders[key.toLowerCase()] = value;
+      });
+      const bodyText = response.status === 204 ? '' : await response.text();
+      return { status: response.status, headers: outHeaders, bodyText };
+    } catch (error) {
+      if (timedOut) {
+        const err = new Error('Превышено время ожидания ответа сервера.');
+        err.name = 'TimeoutError';
+        throw err;
+      }
+      if (controller.signal.aborted) {
+        const err = new Error('Передача приостановлена или отменена.');
+        err.name = 'AbortError';
+        throw err;
+      }
+      throw error;
+    } finally {
+      clearTimeout(timer);
+      activeApiRequests.delete(reqId);
+    }
+  }
+);
+
+ipcMain.handle('da:api-abort', async (event, requestId: string) => {
+  assertTrustedSender(event);
+  const ctrl = activeApiRequests.get(requestId);
+  if (ctrl) {
+    ctrl.abort();
+    activeApiRequests.delete(requestId);
+  }
+  return true;
+});
 
 ipcMain.handle('da:select-files', async (event) => {
   assertTrustedSender(event);
@@ -257,13 +416,7 @@ ipcMain.handle('da:hash-file', async (event, filePath: string) => {
   assertTrustedSender(event);
   const resolved = validateAllowedReadPath(filePath);
   const stats = statSync(resolved);
-  const sha256 = await new Promise<string>((res, rej) => {
-    const hash = createHash('sha256');
-    const stream = createReadStream(resolved);
-    stream.on('data', (chunk) => hash.update(chunk));
-    stream.on('end', () => res(hash.digest('hex')));
-    stream.on('error', rej);
-  });
+  const sha256 = await hashFileStream(resolved);
   return { sha256, size: stats.size };
 });
 
@@ -297,7 +450,7 @@ ipcMain.handle(
     }
   ) => {
     assertTrustedSender(event);
-    const safeUrl = validateDownloadUrl(req.url);
+    const safeUrl = validateRemoteUrl(req.url);
     const safeId = String(req.fileId).replace(/[^a-zA-Z0-9_-]/g, '');
     if (!safeId) throw new Error('Некорректный идентификатор файла.');
     if (!Number.isInteger(req.versionNumber) || req.versionNumber < 1) {
@@ -309,64 +462,115 @@ ipcMain.handle(
     mkdirSync(dir, { recursive: true });
     const target = resolve(join(dir, `v${req.versionNumber}_${sanitizeName(req.fileName)}`));
     if (!isInsideDir(dir, target)) throw new Error('Недопустимый путь сохранения файла.');
-    const tempTarget = `${target}.${Date.now()}.part`;
+    const tempTarget = `${target}.part`;
 
-    const headers: Record<string, string> = { Accept: 'application/octet-stream' };
-    if (req.token) headers.Authorization = `Bearer ${req.token}`;
-    const response = await fetch(safeUrl, {
-      headers,
-      redirect: 'error',
-      signal: AbortSignal.timeout(30000)
-    });
-    if (!response.ok || !response.body) {
-      throw new Error(`Не удалось скачать файл: HTTP ${response.status}`);
+    let resumed = false;
+    let lastError: unknown = null;
+
+    for (let attempt = 0; attempt <= DOWNLOAD_MAX_RETRIES; attempt += 1) {
+      const existingBytes = existsSync(tempTarget) ? statSync(tempTarget).size : 0;
+      const headers: Record<string, string> = { Accept: 'application/octet-stream' };
+      if (req.token) headers.Authorization = `Bearer ${req.token}`;
+      if (existingBytes > 0) headers.Range = `bytes=${existingBytes}-`;
+
+      const controller = new AbortController();
+      let idleTimer: ReturnType<typeof setTimeout> | null = null;
+      const resetIdle = () => {
+        if (idleTimer) clearTimeout(idleTimer);
+        idleTimer = setTimeout(() => controller.abort(), DOWNLOAD_IDLE_TIMEOUT_MS);
+      };
+      resetIdle();
+
+      try {
+        const response = await fetch(safeUrl, {
+          headers,
+          redirect: 'error',
+          signal: controller.signal
+        });
+
+        if (response.status === 416 && existingBytes > 0) {
+          if (idleTimer) clearTimeout(idleTimer);
+          resumed = true;
+          lastError = null;
+          break;
+        }
+        if (!response.ok || !response.body) {
+          throw new Error(`Не удалось скачать файл: HTTP ${response.status}`);
+        }
+
+        const contentRange = response.headers.get('content-range') || '';
+        const isPartial =
+          response.status === 206 && existingBytes > 0 && contentRange.startsWith(`bytes ${existingBytes}-`);
+        if (isPartial) resumed = true;
+        let downloadedBytes = isPartial ? existingBytes : 0;
+
+        const limiter = new Transform({
+          transform(chunk, _encoding, callback) {
+            resetIdle();
+            downloadedBytes += chunk.length;
+            if (downloadedBytes > MAX_DOWNLOAD_BYTES) {
+              callback(new Error('Превышен максимальный допустимый размер скачиваемого файла (5 ГБ).'));
+              return;
+            }
+            callback(null, chunk);
+          }
+        });
+
+        const nodeStream = Readable.fromWeb(response.body as unknown as import('node:stream/web').ReadableStream);
+        const outStream = createWriteStream(tempTarget, { flags: isPartial ? 'a' : 'w', mode: 0o600 });
+        await pipeline(nodeStream, limiter, outStream);
+        lastError = null;
+        break;
+      } catch (error) {
+        lastError = error;
+        const msg = error instanceof Error ? error.message : '';
+        if (msg.includes('5 ГБ') || msg.includes('HTTP 401') || msg.includes('HTTP 403') || msg.includes('HTTP 404')) {
+          if (msg.includes('5 ГБ') && existsSync(tempTarget)) {
+            try {
+              unlinkSync(tempTarget);
+            } catch {}
+          }
+          throw error;
+        }
+        if (attempt === DOWNLOAD_MAX_RETRIES) {
+          throw new Error(
+            'Загрузка прервана из-за обрыва сети. Скачанная часть сохранена — нажмите «Скачать» снова для продолжения.'
+          );
+        }
+      } finally {
+        if (idleTimer) clearTimeout(idleTimer);
+      }
     }
 
-    const hash = createHash('sha256');
-    let downloadedBytes = 0;
-    const limiterAndHash = new Transform({
-      transform(chunk, _encoding, callback) {
-        downloadedBytes += chunk.length;
-        if (downloadedBytes > MAX_DOWNLOAD_BYTES) {
-          callback(new Error('Превышен максимальный допустимый размер скачиваемого файла (5 ГБ).'));
-          return;
-        }
-        hash.update(chunk);
-        callback(null, chunk);
-      }
-    });
+    if (lastError) throw lastError;
 
-    const nodeStream = Readable.fromWeb(response.body as unknown as import('node:stream/web').ReadableStream);
-    const outStream = createWriteStream(tempTarget, { mode: 0o600 });
-    try {
-      await pipeline(nodeStream, limiterAndHash, outStream);
-      const actualSha256 = hash.digest('hex');
-      if (req.expectedSha256 && actualSha256 !== req.expectedSha256.toLowerCase()) {
+    if (req.expectedSha256) {
+      const actualSha256 = await hashFileStream(tempTarget);
+      if (actualSha256 !== req.expectedSha256.toLowerCase()) {
+        if (existsSync(tempTarget)) {
+          try {
+            unlinkSync(tempTarget);
+          } catch {}
+        }
         throw new Error('Контрольная сумма SHA-256 скачанного файла не совпадает. Файл повреждён.');
       }
-      try {
-        renameSync(tempTarget, target);
-      } catch (renameErr) {
-        const code = (renameErr as NodeJS.ErrnoException)?.code;
-        if (code === 'EBUSY' || code === 'EPERM' || code === 'EACCES') {
-          throw new Error('Файл открыт в другой программе. Закройте его в редакторе и повторите скачивание.');
-        }
-        throw renameErr;
+    }
+
+    try {
+      renameSync(tempTarget, target);
+    } catch (renameErr) {
+      const code = (renameErr as NodeJS.ErrnoException)?.code;
+      if (code === 'EBUSY' || code === 'EPERM' || code === 'EACCES') {
+        throw new Error('Файл открыт в другой программе. Закройте его в редакторе и повторите скачивание.');
       }
-    } catch (error) {
-      if (existsSync(tempTarget)) {
-        try {
-          unlinkSync(tempTarget);
-        } catch {}
-      }
-      throw error;
+      throw renameErr;
     }
 
     const realTarget = realpathSync(target);
     const stats = statSync(realTarget);
     allowedReadPaths.add(realTarget);
     allowedOpenPaths.add(realTarget);
-    return { path: realTarget, size: stats.size };
+    return { path: realTarget, size: stats.size, resumed };
   }
 );
 

@@ -390,4 +390,94 @@ describe('DA Desktop — Модуль C', () => {
     expect(passwordInput.value).toBe('');
     expect(screen.queryByText('Баннер 3x2 м')).not.toBeInTheDocument();
   });
+
+  it('отклоняет вход внешней учётной записи (client/partner) в кабинет сотрудника', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.endsWith('/api/v1/auth/login')) {
+          return new Response(
+            JSON.stringify({
+              accessToken: 'client-token',
+              expiresAt: '2026-12-26T00:00:00.000Z',
+              user: { ...user, kind: 'client' },
+              permissions: ['orders.read']
+            }),
+            { status: 200 }
+          );
+        }
+        return new Response(null, { status: 204 });
+      })
+    );
+    render(<App />);
+    submitLogin();
+    expect(await screen.findByText('Доступ к desktop-приложению разрешён только активным сотрудникам.')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Войти' })).toBeInTheDocument();
+  });
+
+  it('сохраняет зависимости, обязательность, готовность и режим согласования при редактировании этапов заказа', async () => {
+    const detailedStages = [
+      {
+        ...orderStages[0],
+        required: true,
+        readiness: ['manual', 'materials'],
+        dependsOnPositions: [],
+        approvalMode: 'employee'
+      },
+      {
+        ...orderStages[1],
+        required: false,
+        readiness: ['approvals'],
+        dependsOnPositions: [0],
+        approvalMode: 'client'
+      }
+    ];
+    let savedPayload: unknown = null;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method || 'GET';
+        if (url.endsWith('/api/v1/auth/login')) {
+          return new Response(
+            JSON.stringify({ accessToken: 'session-token', expiresAt: '2026-12-26T00:00:00.000Z', user, permissions: fullPermissions }),
+            { status: 200 }
+          );
+        }
+        if (url.includes('/api/v1/orders?')) {
+          return new Response(JSON.stringify({ data: [order], totalItems: 1, page: 1, pageSize: 20 }), { status: 200 });
+        }
+        if (url.endsWith(`/api/v1/orders/${order.id}`) && method === 'GET') {
+          return new Response(JSON.stringify(order), { status: 200, headers: { ETag: '"etag-1"' } });
+        }
+        if (url.endsWith(`/api/v1/orders/${order.id}/stages?page=1&pageSize=100`)) {
+          return new Response(JSON.stringify({ data: detailedStages, totalItems: 2, page: 1, pageSize: 100 }), {
+            status: 200,
+            headers: { ETag: '"st-1"' }
+          });
+        }
+        if (url.endsWith(`/api/v1/orders/${order.id}/stages`) && method === 'PUT') {
+          savedPayload = JSON.parse(String(init?.body || '[]'));
+          return new Response(JSON.stringify(detailedStages), { status: 200, headers: { ETag: '"st-2"' } });
+        }
+        return new Response(JSON.stringify({ data: [], totalItems: 0, page: 1, pageSize: 100 }), { status: 200 });
+      })
+    );
+    render(<App />);
+    submitLogin();
+    fireEvent.click(await screen.findByText('Баннер 3x2 м'));
+    fireEvent.click(await screen.findByRole('button', { name: 'Настроить этапы' }));
+    const saveBtns = screen.getAllByRole('button', { name: 'Сохранить' });
+    fireEvent.click(saveBtns[0]);
+    await waitFor(() => expect(savedPayload).toBeTruthy());
+    const list = savedPayload as Array<Record<string, unknown>>;
+    expect(list[0].required).toBe(true);
+    expect(list[0].readiness).toEqual(['manual', 'materials']);
+    expect(list[0].approvalMode).toBe('employee');
+    expect(list[1].required).toBe(false);
+    expect(list[1].readiness).toEqual(['approvals']);
+    expect(list[1].dependsOnPositions).toEqual([0]);
+    expect(list[1].approvalMode).toBe('client');
+  });
 });

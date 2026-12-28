@@ -54,7 +54,7 @@ import type {
   Workflow
 } from './types';
 import { useFocusTrap } from './utils/focusTrap';
-import { formatBytes, formatDate, formatDateTime, sha256Blob, visibilityLabel } from './utils/format';
+import { fileFormatLabel, formatBytes, formatDate, formatDateTime, sha256Blob, visibilityLabel } from './utils/format';
 
 const NAV_ITEMS: { id: Section; label: string; icon: typeof LayoutList; perm?: string }[] = [
   { id: 'orders', label: 'Заказы', icon: LayoutList, perm: 'orders.read' },
@@ -428,6 +428,12 @@ export default function App() {
         .me()
         .then((result) => {
           if (!active) return;
+          if (result.user.kind !== 'employee' || !result.user.enabled) {
+            api.setToken(null);
+            void persistToken(null);
+            setAuthRequired(true);
+            return;
+          }
           setSession({ accessToken: token, expiresAt: '', user: result.user, permissions: result.permissions });
           setAuthRequired(false);
           setOnline(true);
@@ -492,6 +498,16 @@ export default function App() {
     setBusy(true);
     try {
       const result = await api.login(login.trim(), password);
+      if (result.user.kind !== 'employee' || !result.user.enabled) {
+        api.setToken(result.accessToken);
+        try {
+          await api.logout();
+        } catch {}
+        api.setToken(null);
+        await persistToken(null);
+        setPassword('');
+        throw new Error('Доступ к desktop-приложению разрешён только активным сотрудникам.');
+      }
       api.setToken(result.accessToken);
       await persistToken(result.accessToken);
       setPassword('');
@@ -1632,7 +1648,9 @@ export default function App() {
                           <div>
                             <b>{file.currentVersion.name}</b>
                             <small>
-                              Версия {file.currentVersion.number} · {formatBytes(file.currentVersion.size)} ·{' '}
+                              {fileFormatLabel(file.currentVersion.name, file.currentVersion.mediaType)} · Версия{' '}
+                              {file.currentVersion.number} · {formatBytes(file.currentVersion.size)} · Автор:{' '}
+                              {file.currentVersion.authorId ? `${file.currentVersion.authorId.slice(0, 8)}…` : 'Система'} ·{' '}
                               {visibilityLabel(file.currentVersion.visibility)} · {formatDateTime(file.currentVersion.createdAt)}
                             </small>
                           </div>

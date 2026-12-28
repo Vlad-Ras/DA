@@ -36,19 +36,28 @@ import type {
   OrderTransitionAction,
   Participant,
   ParticipantKind,
-  StageInput,
   StageTransitionAction,
   Visibility,
   Workflow
 } from '../types';
 import { useFocusTrap } from '../utils/focusTrap';
 import {
+  createEmptyEditableStage,
+  toEditableStages,
+  toStageInputs,
+  type ApprovalMode,
+  type EditableStage,
+  type ReadinessKind
+} from '../utils/stages';
+import {
+  fileFormatLabel,
   formatBytes,
   formatDate,
   formatDateTime,
   historyActionLabel,
   orderStateLabel,
   stageStateLabel,
+  UUID_PATTERN,
   visibilityLabel
 } from '../utils/format';
 import ConfirmDialog from './ConfirmDialog';
@@ -97,7 +106,7 @@ export default function OrderDetailModal({
   const [stagesEtag, setStagesEtag] = useState<string | null>(null);
   const [stagesError, setStagesError] = useState<string | null>(null);
   const [editingStages, setEditingStages] = useState(false);
-  const [draftStages, setDraftStages] = useState<StageInput[]>([]);
+  const [draftStages, setDraftStages] = useState<EditableStage[]>([]);
   const [selectedWorkflowId, setSelectedWorkflowId] = useState('');
   const [comments, setComments] = useState<CommentItem[]>([]);
   const [commentsError, setCommentsError] = useState<string | null>(null);
@@ -325,22 +334,38 @@ export default function OrderDetailModal({
   }
 
   function startEditOrderStages() {
-    setDraftStages(
-      stages.map((s, idx) => ({ id: s.id, name: s.name, externalStatus: s.externalStatus, position: idx }))
-    );
+    setDraftStages(toEditableStages(stages));
     setEditingStages(true);
+  }
+
+  function updateDraftStage(index: number, patch: Partial<EditableStage>) {
+    setDraftStages((prev) => prev.map((x, i) => (i === index ? { ...x, ...patch } : x)));
+  }
+
+  function toggleDraftDependency(stageIdx: number, depKey: string) {
+    setDraftStages((prev) =>
+      prev.map((item, i) => {
+        if (i !== stageIdx) return item;
+        const exists = item.depKeys.includes(depKey);
+        return { ...item, depKeys: exists ? item.depKeys.filter((k) => k !== depKey) : [...item.depKeys, depKey] };
+      })
+    );
+  }
+
+  function toggleDraftReadiness(stageIdx: number, flag: ReadinessKind) {
+    setDraftStages((prev) =>
+      prev.map((item, i) => {
+        if (i !== stageIdx) return item;
+        const exists = item.readiness.includes(flag);
+        const next = exists ? item.readiness.filter((r) => r !== flag) : [...item.readiness, flag];
+        return { ...item, readiness: next.length ? next : ['manual'] };
+      })
+    );
   }
 
   async function saveOrderStages() {
     if (!order || !stagesEtag) return;
-    const cleaned = draftStages
-      .map((s, pos) => ({
-        ...(s.id ? { id: s.id } : {}),
-        name: s.name.trim(),
-        externalStatus: s.externalStatus.trim(),
-        position: pos
-      }))
-      .filter((s) => s.name && s.externalStatus);
+    const cleaned = toStageInputs(draftStages);
     if (!cleaned.length) {
       onError(new Error('Добавьте хотя бы один этап.'));
       return;
@@ -392,7 +417,10 @@ export default function OrderDetailModal({
   async function handleAddParticipant(e: React.FormEvent) {
     e.preventDefault();
     const uid = newPartUserId.trim();
-    if (!uid) return;
+    if (!UUID_PATTERN.test(uid)) {
+      onError(new Error('Укажите корректный UUID пользователя.'));
+      return;
+    }
     await handleSaveParticipants([...participants, { userId: uid, kind: newPartKind }]);
     setNewPartUserId('');
   }
@@ -693,69 +721,128 @@ export default function OrderDetailModal({
                     {draftStages.map((st, idx) => {
                       const isCurrent = Boolean(st.id && st.id === order.currentStageId);
                       return (
-                        <div className="wf-stage-row" key={st.id || idx}>
-                          <span className="wf-pos">{idx + 1}</span>
-                          <input
-                            aria-label={`Этап заказа ${idx + 1}`}
-                            value={st.name}
-                            onChange={(e) =>
-                              setDraftStages((prev) => prev.map((x, i) => (i === idx ? { ...x, name: e.target.value } : x)))
-                            }
-                            placeholder="Название этапа"
-                          />
-                          <input
-                            aria-label={`Статус этапа ${idx + 1}`}
-                            value={st.externalStatus}
-                            onChange={(e) =>
-                              setDraftStages((prev) => prev.map((x, i) => (i === idx ? { ...x, externalStatus: e.target.value } : x)))
-                            }
-                            placeholder="Отображаемый статус"
-                          />
-                          <div className="wf-stage-btns">
-                            <button
-                              type="button"
-                              className="icon-btn"
-                              aria-label="Переместить выше"
-                              disabled={idx === 0}
-                              onClick={() =>
-                                setDraftStages((prev) => {
-                                  const next = [...prev];
-                                  const [m] = next.splice(idx, 1);
-                                  next.splice(idx - 1, 0, m);
-                                  return next.map((item, pos) => ({ ...item, position: pos }));
-                                })
-                              }
-                            >
-                              <ArrowUp size={16} strokeWidth={1.75} />
-                            </button>
-                            <button
-                              type="button"
-                              className="icon-btn"
-                              aria-label="Переместить ниже"
-                              disabled={idx === draftStages.length - 1}
-                              onClick={() =>
-                                setDraftStages((prev) => {
-                                  const next = [...prev];
-                                  const [m] = next.splice(idx, 1);
-                                  next.splice(idx + 1, 0, m);
-                                  return next.map((item, pos) => ({ ...item, position: pos }));
-                                })
-                              }
-                            >
-                              <ArrowDown size={16} strokeWidth={1.75} />
-                            </button>
-                            <button
-                              type="button"
-                              className="icon-btn"
-                              aria-label="Удалить этап"
-                              disabled={isCurrent || draftStages.length <= 1}
-                              onClick={() =>
-                                setDraftStages((prev) => prev.filter((_, i) => i !== idx).map((item, pos) => ({ ...item, position: pos })))
-                              }
-                            >
-                              <Trash2 size={16} strokeWidth={1.75} />
-                            </button>
+                        <div className="wf-stage-item" key={st.key}>
+                          <div className="wf-stage-row">
+                            <span className="wf-pos">{idx + 1}</span>
+                            <input
+                              aria-label={`Этап заказа ${idx + 1}`}
+                              value={st.name}
+                              onChange={(e) => updateDraftStage(idx, { name: e.target.value })}
+                              placeholder="Название этапа"
+                            />
+                            <input
+                              aria-label={`Статус этапа ${idx + 1}`}
+                              value={st.externalStatus}
+                              onChange={(e) => updateDraftStage(idx, { externalStatus: e.target.value })}
+                              placeholder="Отображаемый статус"
+                            />
+                            <div className="wf-stage-btns">
+                              <button
+                                type="button"
+                                className="icon-btn"
+                                aria-label="Переместить выше"
+                                disabled={idx === 0}
+                                onClick={() =>
+                                  setDraftStages((prev) => {
+                                    const next = [...prev];
+                                    const [m] = next.splice(idx, 1);
+                                    next.splice(idx - 1, 0, m);
+                                    return next;
+                                  })
+                                }
+                              >
+                                <ArrowUp size={16} strokeWidth={1.75} />
+                              </button>
+                              <button
+                                type="button"
+                                className="icon-btn"
+                                aria-label="Переместить ниже"
+                                disabled={idx === draftStages.length - 1}
+                                onClick={() =>
+                                  setDraftStages((prev) => {
+                                    const next = [...prev];
+                                    const [m] = next.splice(idx, 1);
+                                    next.splice(idx + 1, 0, m);
+                                    return next;
+                                  })
+                                }
+                              >
+                                <ArrowDown size={16} strokeWidth={1.75} />
+                              </button>
+                              <button
+                                type="button"
+                                className="icon-btn"
+                                aria-label="Удалить этап"
+                                disabled={isCurrent || draftStages.length <= 1}
+                                onClick={() =>
+                                  setDraftStages((prev) => {
+                                    const removedKey = prev[idx]?.key;
+                                    return prev
+                                      .filter((_, i) => i !== idx)
+                                      .map((item) => ({ ...item, depKeys: item.depKeys.filter((k) => k !== removedKey) }));
+                                  })
+                                }
+                              >
+                                <Trash2 size={16} strokeWidth={1.75} />
+                              </button>
+                            </div>
                           </div>
+                          <div className="wf-stage-meta">
+                            <label className="wf-check">
+                              <input
+                                type="checkbox"
+                                checked={st.required}
+                                onChange={(e) => updateDraftStage(idx, { required: e.target.checked })}
+                              />
+                              Обязательный
+                            </label>
+                            <label className="wf-inline-select">
+                              <span>Согласование:</span>
+                              <select
+                                aria-label={`Согласование этапа заказа ${idx + 1}`}
+                                value={st.approvalMode ?? 'none'}
+                                onChange={(e) => updateDraftStage(idx, { approvalMode: e.target.value as ApprovalMode })}
+                              >
+                                <option value="none">Нет</option>
+                                <option value="employee">Сотрудник</option>
+                                <option value="client">Клиент</option>
+                                <option value="both">Сотрудник и клиент</option>
+                              </select>
+                            </label>
+                            <label className="wf-check">
+                              <input
+                                type="checkbox"
+                                checked={st.readiness.includes('materials')}
+                                onChange={() => toggleDraftReadiness(idx, 'materials')}
+                              />
+                              Нужны материалы
+                            </label>
+                            <label className="wf-check">
+                              <input
+                                type="checkbox"
+                                checked={st.readiness.includes('approvals')}
+                                onChange={() => toggleDraftReadiness(idx, 'approvals')}
+                              />
+                              Нужно согласование
+                            </label>
+                          </div>
+                          {draftStages.length > 1 && (
+                            <div className="wf-stage-deps">
+                              <small>Зависит от:</small>
+                              {draftStages.map((other, otherIdx) =>
+                                other.key === st.key ? null : (
+                                  <label className="wf-check" key={other.key}>
+                                    <input
+                                      type="checkbox"
+                                      checked={st.depKeys.includes(other.key)}
+                                      onChange={() => toggleDraftDependency(idx, other.key)}
+                                    />
+                                    {otherIdx + 1}. {other.name || `Этап ${otherIdx + 1}`}
+                                  </label>
+                                )
+                              )}
+                            </div>
+                          )}
                         </div>
                       );
                     })}
@@ -764,9 +851,7 @@ export default function OrderDetailModal({
                     <button
                       type="button"
                       className="btn secondary"
-                      onClick={() =>
-                        setDraftStages((prev) => [...prev, { name: '', externalStatus: 'В работе', position: prev.length }])
-                      }
+                      onClick={() => setDraftStages((prev) => [...prev, createEmptyEditableStage()])}
                     >
                       <Plus size={16} strokeWidth={1.75} />
                       Добавить этап
@@ -903,7 +988,9 @@ export default function OrderDetailModal({
                         <div>
                           <b>{file.currentVersion.name}</b>
                           <small>
-                            Версия {file.currentVersion.number} · {formatBytes(file.currentVersion.size)} ·{' '}
+                            {fileFormatLabel(file.currentVersion.name, file.currentVersion.mediaType)} · Версия{' '}
+                            {file.currentVersion.number} · {formatBytes(file.currentVersion.size)} · Автор:{' '}
+                            {file.currentVersion.authorId ? `${file.currentVersion.authorId.slice(0, 8)}…` : 'Система'} ·{' '}
                             {visibilityLabel(file.currentVersion.visibility)} · {formatDateTime(file.currentVersion.createdAt)}
                           </small>
                         </div>

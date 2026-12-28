@@ -131,7 +131,7 @@ export class ApiClient {
     init: RequestInit = {},
     includeAuth = true,
     timeoutMs = 30000
-  ): Promise<Response> {
+  ): Promise<{ status: number; headers: Headers; text: () => Promise<string>; json: () => Promise<unknown>; blob: () => Promise<Blob> }> {
     const base = validateServerUrl(this.base);
     const headers = new Headers(init.headers);
     if (!headers.has('Accept')) headers.set('Accept', 'application/json');
@@ -139,6 +139,82 @@ export class ApiClient {
       headers.set('Content-Type', 'application/json');
     }
     if (includeAuth && this.token) headers.set('Authorization', `Bearer ${this.token}`);
+
+    if (typeof window !== 'undefined' && window.daDesktop?.apiRequest) {
+      const requestId = crypto.randomUUID();
+      const headerObj: Record<string, string> = {};
+      headers.forEach((value, key) => {
+        headerObj[key] = value;
+      });
+      const onExternalAbort = () => {
+        void window.daDesktop?.apiAbort(requestId);
+      };
+      if (init.signal) {
+        if (init.signal.aborted) {
+          throw new ApiError('Передача приостановлена или отменена.', 0, 'ABORTED');
+        }
+        init.signal.addEventListener('abort', onExternalAbort, { once: true });
+      }
+      let bodyText: string | undefined;
+      let bodyBytes: Uint8Array | undefined;
+      if (typeof init.body === 'string') {
+        bodyText = init.body;
+      } else if (init.body instanceof Uint8Array) {
+        bodyBytes = init.body;
+      } else if (init.body instanceof ArrayBuffer) {
+        bodyBytes = new Uint8Array(init.body);
+      } else if (init.body instanceof Blob) {
+        bodyBytes = new Uint8Array(await init.body.arrayBuffer());
+      }
+      let ipcRes: { status: number; headers: Record<string, string>; bodyText: string };
+      try {
+        ipcRes = await window.daDesktop.apiRequest({
+          requestId,
+          url: `${base}${path}`,
+          method: init.method || 'GET',
+          headers: headerObj,
+          bodyText,
+          bodyBytes,
+          timeoutMs
+        });
+      } catch (error) {
+        const name = error instanceof Error ? error.name : '';
+        const msg = error instanceof Error ? error.message : '';
+        if (name === 'TimeoutError' || msg.includes('время ожидания')) {
+          throw new ApiError('Превышено время ожидания ответа сервера.', 0, 'TIMEOUT');
+        }
+        if (init.signal?.aborted || name === 'AbortError' || msg.includes('приостановлена или отменена')) {
+          throw new ApiError('Передача приостановлена или отменена.', 0, 'ABORTED');
+        }
+        throw new ApiError('Не удалось подключиться к API. Проверьте адрес сервера и состояние службы.', 0, 'NETWORK_ERROR');
+      } finally {
+        if (init.signal) init.signal.removeEventListener('abort', onExternalAbort);
+      }
+      const resHeaders = new Headers(ipcRes.headers);
+      if (ipcRes.status < 200 || ipcRes.status >= 300) {
+        let data: { message?: string; code?: string; details?: Array<{ field?: string; reason: string }>; offset?: number } = {};
+        try {
+          data = JSON.parse(ipcRes.bodyText || '{}');
+        } catch {}
+        const offsetHeader = resHeaders.get('Upload-Offset');
+        const parsedOffset = offsetHeader !== null ? Number(offsetHeader) : data.offset;
+        throw new ApiError(
+          data.message || `Ошибка API: HTTP ${ipcRes.status}`,
+          ipcRes.status,
+          data.code,
+          data.details,
+          Number.isFinite(parsedOffset) ? parsedOffset : undefined
+        );
+      }
+      return {
+        status: ipcRes.status,
+        headers: resHeaders,
+        text: async () => ipcRes.bodyText,
+        json: async () => JSON.parse(ipcRes.bodyText || 'null'),
+        blob: async () => new Blob([ipcRes.bodyText])
+      };
+    }
+
     const timeoutController = new AbortController();
     let timedOut = false;
     const onExternalAbort = () => timeoutController.abort();
@@ -204,6 +280,28 @@ export class ApiClient {
 
   async health(overrideBase?: string): Promise<{ status: 'ok' }> {
     const targetBase = validateServerUrl(overrideBase ?? this.base);
+    if (typeof window !== 'undefined' && window.daDesktop?.apiRequest) {
+      let ipcRes: { status: number; headers: Record<string, string>; bodyText: string };
+      try {
+        ipcRes = await window.daDesktop.apiRequest({
+          requestId: crypto.randomUUID(),
+          url: `${targetBase}/health`,
+          method: 'GET',
+          headers: { Accept: 'application/json' },
+          timeoutMs: 15000
+        });
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : '';
+        if (msg.includes('время ожидания')) {
+          throw new ApiError('Превышено время ожидания ответа сервера.', 0, 'TIMEOUT');
+        }
+        throw new ApiError('Не удалось подключиться к API. Проверьте адрес сервера и состояние службы.', 0, 'NETWORK_ERROR');
+      }
+      if (ipcRes.status < 200 || ipcRes.status >= 300) {
+        throw new ApiError(`Ошибка API: HTTP ${ipcRes.status}`, ipcRes.status);
+      }
+      return JSON.parse(ipcRes.bodyText || '{"status":"ok"}') as { status: 'ok' };
+    }
     const controller = new AbortController();
     let timedOut = false;
     const timer = globalThis.setTimeout(() => {

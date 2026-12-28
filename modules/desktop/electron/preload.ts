@@ -1,6 +1,16 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron';
 
 contextBridge.exposeInMainWorld('daDesktop', {
+  apiRequest: (req: {
+    requestId: string;
+    url: string;
+    method: string;
+    headers: Record<string, string>;
+    bodyText?: string;
+    bodyBytes?: Uint8Array;
+    timeoutMs?: number;
+  }) => ipcRenderer.invoke('da:api-request', req),
+  apiAbort: (requestId: string) => ipcRenderer.invoke('da:api-abort', requestId),
   selectFiles: () => ipcRenderer.invoke('da:select-files'),
   registerDroppedFiles: (files: File[]) => {
     const paths: string[] = [];
