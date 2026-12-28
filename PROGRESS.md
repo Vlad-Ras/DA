@@ -6,7 +6,7 @@
 2. [x] feat(files): api stubs — 16 endpoints, 501 Not Implemented
 3. [x] feat(files): db models + alembic + real /da/migrate + /health checks DB+storage
 4. [x] feat(files): storage backend (local), upload sessions API (create / get / cancel)
-5. [ ] feat(files): appendUpload (PATCH с Upload-Offset) + completeUpload (sha256, версия)
+5. [x] feat(files): appendUpload (PATCH с Upload-Offset) + completeUpload (SHA-256, File+FileVersion)
 6. [ ] feat(files): files API (list / get / delete / restore)
 7. [ ] feat(files): versions API (list / get / download / restore)
 8. [ ] feat(files): intake API
@@ -71,6 +71,17 @@
 - `GET /uploads/{id}` (200) возвращает `Upload-Offset`.
 - `DELETE /uploads/{id}` (204) идемпотентен: повторный вызов на cancelled → 204;
   на complete → 409.
+- PATCH /uploads: optimistic locking через `UPDATE ... WHERE offset = expected`;
+  неверный offset → 409 UploadOffsetConflict + заголовок `Upload-Offset`.
+- PATCH /uploads: лимит `maxChunkSize` (8 МиБ) за запрос; `offset + total ≤ size`.
+- completeUpload: `SELECT ... FOR UPDATE` на session; идемпотентен
+  (повтор на complete → 200 с тем же результатом).
+- completeUpload: копирует temp → permanent (`permanent/{version_id}`)
+  с одновременным SHA-256; несоответствие → 422, объект удаляется.
+- completeUpload: новый файл → File(state=active, revision=1) + FileVersion(number=1);
+  для target_file_id → FileVersion(number=max+1), File.revision += 1.
+- temp-файл удаляется после успешного complete; при ошибке — permanent удаляется.
+
 
 ## Открытые вопросы
 
