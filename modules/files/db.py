@@ -1,4 +1,5 @@
 from sqlalchemy import MetaData, create_engine
+from sqlalchemy.engine import URL
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
 
 from files.config import settings
@@ -10,16 +11,18 @@ class Base(DeclarativeBase):
     metadata = MetaData(schema=SCHEMA)
 
 
-def _build_url(user: str, password: str) -> str:
-    return (
-        f"postgresql+psycopg://{user}:{password}"
-        f"@{settings.da_db_host}:{settings.da_db_port}/{settings.da_db_name}"
+def build_url(user: str, password: str) -> URL:
+    return URL.create(
+        "postgresql+psycopg", username=user, password=password,
+        host=settings.da_db_host, port=settings.da_db_port, database=settings.da_db_name,
     )
 
 
 engine = create_engine(
-    _build_url(settings.da_db_user, settings.da_db_password),
+    build_url(settings.da_db_user, settings.da_db_password),
     pool_pre_ping=True,
+    connect_args={"connect_timeout": 3},
+    pool_timeout=3,
     pool_size=5,
     max_overflow=10,
     future=True,
