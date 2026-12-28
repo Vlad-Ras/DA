@@ -34,6 +34,20 @@ export async function sha256Blob(blob: Blob): Promise<string> {
     .join('');
 }
 
+export const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+export function fileFormatLabel(name: string, mediaType?: string | null): string {
+  const dot = name.lastIndexOf('.');
+  if (dot > 0 && dot < name.length - 1) {
+    return name.slice(dot + 1).toUpperCase();
+  }
+  if (mediaType) {
+    const slash = mediaType.indexOf('/');
+    return (slash >= 0 ? mediaType.slice(slash + 1) : mediaType).toUpperCase();
+  }
+  return 'ФАЙЛ';
+}
+
 export function visibilityLabel(visibility: string): string {
   return visibility === 'external' ? 'Виден клиенту' : 'Только сотрудники';
 }

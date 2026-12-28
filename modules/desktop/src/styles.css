@@ -1359,6 +1359,60 @@ tbody td {
   gap: 8px;
 }
 
+.wf-stage-item {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--canvas);
+  padding: 12px;
+  display: grid;
+  gap: 8px;
+}
+
+.wf-stage-meta,
+.wf-stage-deps {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.wf-stage-deps small {
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.wf-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text);
+}
+
+.wf-check input {
+  width: auto;
+  height: auto;
+  min-height: 0;
+  margin: 0;
+}
+
+.wf-inline-select {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text);
+}
+
+.wf-inline-select select {
+  width: auto;
+  height: 32px;
+  padding: 0 8px;
+  font-size: 12px;
+}
+
 .wf-stage-row {
   display: grid;
   grid-template-columns: 24px 1fr 1fr auto;

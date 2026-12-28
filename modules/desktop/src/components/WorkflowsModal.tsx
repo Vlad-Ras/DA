@@ -1,8 +1,16 @@
 import { useEffect, useRef, useState } from 'react';
 import { Archive, ArrowDown, ArrowUp, CheckCircle2, Plus, Save, Trash2, X } from 'lucide-react';
 import type { ApiClient } from '../api/client';
-import type { StageInput, Workflow } from '../types';
+import type { Workflow } from '../types';
 import { useFocusTrap } from '../utils/focusTrap';
+import {
+  createEmptyEditableStage,
+  toEditableStages,
+  toStageInputs,
+  type ApprovalMode,
+  type EditableStage,
+  type ReadinessKind
+} from '../utils/stages';
 import ConfirmDialog from './ConfirmDialog';
 
 interface WorkflowsModalProps {
@@ -29,8 +37,8 @@ export default function WorkflowsModal({
   const [etag, setEtag] = useState<string | null>(null);
   const [name, setName] = useState('');
   const [archived, setArchived] = useState(false);
-  const [stages, setStages] = useState<StageInput[]>([
-    { name: 'Подготовка макета', externalStatus: 'В работе', position: 0 }
+  const [stages, setStages] = useState<EditableStage[]>([
+    { ...createEmptyEditableStage(), name: 'Подготовка макета', externalStatus: 'В работе' }
   ]);
   const [busy, setBusy] = useState(false);
   const [confirmArchive, setConfirmArchive] = useState(false);
@@ -63,7 +71,7 @@ export default function WorkflowsModal({
       setEtag(null);
       setName('');
       setArchived(false);
-      setStages([{ name: 'Приём макета', externalStatus: 'В работе', position: 0 }]);
+      setStages([{ ...createEmptyEditableStage(), name: 'Приём макета', externalStatus: 'В работе' }]);
       return;
     }
     setBusy(true);
@@ -73,11 +81,7 @@ export default function WorkflowsModal({
       setEtag(res.etag);
       setName(res.data.name);
       setArchived(res.data.archived);
-      setStages(
-        [...res.data.stages]
-          .sort((a, b) => a.position - b.position)
-          .map((s, idx) => ({ id: s.id, name: s.name, externalStatus: s.externalStatus, position: idx }))
-      );
+      setStages(toEditableStages(res.data.stages));
     } catch (error) {
       onError(error);
     } finally {
@@ -86,11 +90,32 @@ export default function WorkflowsModal({
   }
 
   function addStage() {
-    setStages((prev) => [...prev, { name: '', externalStatus: 'В работе', position: prev.length }]);
+    setStages((prev) => [...prev, createEmptyEditableStage()]);
   }
 
-  function updateStage(index: number, patch: Partial<StageInput>) {
+  function updateStage(index: number, patch: Partial<EditableStage>) {
     setStages((prev) => prev.map((item, i) => (i === index ? { ...item, ...patch } : item)));
+  }
+
+  function toggleDependency(stageIdx: number, depKey: string) {
+    setStages((prev) =>
+      prev.map((item, i) => {
+        if (i !== stageIdx) return item;
+        const exists = item.depKeys.includes(depKey);
+        return { ...item, depKeys: exists ? item.depKeys.filter((k) => k !== depKey) : [...item.depKeys, depKey] };
+      })
+    );
+  }
+
+  function toggleReadiness(stageIdx: number, flag: ReadinessKind) {
+    setStages((prev) =>
+      prev.map((item, i) => {
+        if (i !== stageIdx) return item;
+        const exists = item.readiness.includes(flag);
+        const next = exists ? item.readiness.filter((r) => r !== flag) : [...item.readiness, flag];
+        return { ...item, readiness: next.length ? next : ['manual'] };
+      })
+    );
   }
 
   function moveStage(index: number, delta: number) {
@@ -100,25 +125,23 @@ export default function WorkflowsModal({
       const next = [...prev];
       const [moved] = next.splice(index, 1);
       next.splice(target, 0, moved);
-      return next.map((s, pos) => ({ ...s, position: pos }));
+      return next;
     });
   }
 
   function removeStage(index: number) {
-    setStages((prev) => prev.filter((_, i) => i !== index).map((s, pos) => ({ ...s, position: pos })));
+    setStages((prev) => {
+      const removedKey = prev[index]?.key;
+      return prev
+        .filter((_, i) => i !== index)
+        .map((st) => ({ ...st, depKeys: st.depKeys.filter((k) => k !== removedKey) }));
+    });
   }
 
   async function saveWorkflow(e: React.FormEvent) {
     e.preventDefault();
     if (!canWrite || archived) return;
-    const cleaned = stages
-      .map((s, pos) => ({
-        ...(s.id ? { id: s.id } : {}),
-        name: s.name.trim(),
-        externalStatus: s.externalStatus.trim(),
-        position: pos
-      }))
-      .filter((s) => s.name && s.externalStatus);
+    const cleaned = toStageInputs(stages);
     if (!name.trim() || !cleaned.length) {
       onError(new Error('Укажите название шаблона и хотя бы один заполненный этап.'));
       return;
@@ -130,11 +153,13 @@ export default function WorkflowsModal({
         setSelectedId(res.data.id);
         setEtag(res.etag);
         setArchived(res.data.archived);
+        setStages(toEditableStages(res.data.stages));
         await onChanged(`Шаблон «${res.data.name}» создан.`);
       } else {
         if (!etag) throw new Error('Не получен ETag шаблона. Переоткройте шаблон.');
         const res = await api.updateWorkflow(selectedId, { name: name.trim(), stages: cleaned }, etag);
         setEtag(res.etag);
+        setStages(toEditableStages(res.data.stages));
         await onChanged(`Шаблон «${res.data.name}» обновлён.`);
       }
     } catch (error) {
@@ -191,7 +216,7 @@ export default function WorkflowsModal({
         <div className="modal-head">
           <div>
             <h2 id="workflows-modal-title">Настройка этапов</h2>
-            <p>Шаблоны публикуются в неизменяемые версии и назначаются заказам без изменения истории существующих заказов.</p>
+            <p>Шаблоны публикуются в неизменяемые версии и сохраняют зависимости, обязательность и режим согласования.</p>
           </div>
           <button type="button" className="icon-btn" aria-label="Закрыть" onClick={onClose}>
             <X size={16} strokeWidth={1.75} />
@@ -252,53 +277,116 @@ export default function WorkflowsModal({
 
             <div className="wf-stages-list">
               {stages.map((st, idx) => (
-                <div className="wf-stage-row" key={st.id || idx}>
-                  <span className="wf-pos">{idx + 1}</span>
-                  <input
-                    aria-label={`Название этапа ${idx + 1}`}
-                    placeholder="Название этапа"
-                    value={st.name}
-                    onChange={(e) => updateStage(idx, { name: e.target.value })}
-                    disabled={!canWrite || archived || busy}
-                    required
-                  />
-                  <input
-                    aria-label={`Статус для клиента ${idx + 1}`}
-                    placeholder="Отображаемый статус"
-                    value={st.externalStatus}
-                    onChange={(e) => updateStage(idx, { externalStatus: e.target.value })}
-                    disabled={!canWrite || archived || busy}
-                    required
-                  />
-                  {canWrite && !archived && (
-                    <div className="wf-stage-btns">
-                      <button
-                        type="button"
-                        className="icon-btn"
-                        aria-label="Переместить выше"
-                        disabled={idx === 0 || busy}
-                        onClick={() => moveStage(idx, -1)}
+                <div className="wf-stage-item" key={st.key}>
+                  <div className="wf-stage-row">
+                    <span className="wf-pos">{idx + 1}</span>
+                    <input
+                      aria-label={`Название этапа ${idx + 1}`}
+                      placeholder="Название этапа"
+                      value={st.name}
+                      onChange={(e) => updateStage(idx, { name: e.target.value })}
+                      disabled={!canWrite || archived || busy}
+                      required
+                    />
+                    <input
+                      aria-label={`Статус для клиента ${idx + 1}`}
+                      placeholder="Отображаемый статус"
+                      value={st.externalStatus}
+                      onChange={(e) => updateStage(idx, { externalStatus: e.target.value })}
+                      disabled={!canWrite || archived || busy}
+                      required
+                    />
+                    {canWrite && !archived && (
+                      <div className="wf-stage-btns">
+                        <button
+                          type="button"
+                          className="icon-btn"
+                          aria-label="Переместить выше"
+                          disabled={idx === 0 || busy}
+                          onClick={() => moveStage(idx, -1)}
+                        >
+                          <ArrowUp size={16} strokeWidth={1.75} />
+                        </button>
+                        <button
+                          type="button"
+                          className="icon-btn"
+                          aria-label="Переместить ниже"
+                          disabled={idx === stages.length - 1 || busy}
+                          onClick={() => moveStage(idx, 1)}
+                        >
+                          <ArrowDown size={16} strokeWidth={1.75} />
+                        </button>
+                        <button
+                          type="button"
+                          className="icon-btn"
+                          aria-label="Удалить этап"
+                          disabled={stages.length <= 1 || busy}
+                          onClick={() => removeStage(idx)}
+                        >
+                          <Trash2 size={16} strokeWidth={1.75} />
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                  <div className="wf-stage-meta">
+                    <label className="wf-check">
+                      <input
+                        type="checkbox"
+                        checked={st.required}
+                        onChange={(e) => updateStage(idx, { required: e.target.checked })}
+                        disabled={!canWrite || archived || busy}
+                      />
+                      Обязательный
+                    </label>
+                    <label className="wf-inline-select">
+                      <span>Согласование:</span>
+                      <select
+                        aria-label={`Режим согласования этапа ${idx + 1}`}
+                        value={st.approvalMode ?? 'none'}
+                        onChange={(e) => updateStage(idx, { approvalMode: e.target.value as ApprovalMode })}
+                        disabled={!canWrite || archived || busy}
                       >
-                        <ArrowUp size={16} strokeWidth={1.75} />
-                      </button>
-                      <button
-                        type="button"
-                        className="icon-btn"
-                        aria-label="Переместить ниже"
-                        disabled={idx === stages.length - 1 || busy}
-                        onClick={() => moveStage(idx, 1)}
-                      >
-                        <ArrowDown size={16} strokeWidth={1.75} />
-                      </button>
-                      <button
-                        type="button"
-                        className="icon-btn"
-                        aria-label="Удалить этап"
-                        disabled={stages.length <= 1 || busy}
-                        onClick={() => removeStage(idx)}
-                      >
-                        <Trash2 size={16} strokeWidth={1.75} />
-                      </button>
+                        <option value="none">Нет</option>
+                        <option value="employee">Сотрудник</option>
+                        <option value="client">Клиент</option>
+                        <option value="both">Сотрудник и клиент</option>
+                      </select>
+                    </label>
+                    <label className="wf-check">
+                      <input
+                        type="checkbox"
+                        checked={st.readiness.includes('materials')}
+                        onChange={() => toggleReadiness(idx, 'materials')}
+                        disabled={!canWrite || archived || busy}
+                      />
+                      Нужны материалы
+                    </label>
+                    <label className="wf-check">
+                      <input
+                        type="checkbox"
+                        checked={st.readiness.includes('approvals')}
+                        onChange={() => toggleReadiness(idx, 'approvals')}
+                        disabled={!canWrite || archived || busy}
+                      />
+                      Нужно согласование
+                    </label>
+                  </div>
+                  {stages.length > 1 && (
+                    <div className="wf-stage-deps">
+                      <small>Зависит от:</small>
+                      {stages.map((other, otherIdx) =>
+                        other.key === st.key ? null : (
+                          <label className="wf-check" key={other.key}>
+                            <input
+                              type="checkbox"
+                              checked={st.depKeys.includes(other.key)}
+                              onChange={() => toggleDependency(idx, other.key)}
+                              disabled={!canWrite || archived || busy}
+                            />
+                            {otherIdx + 1}. {other.name || `Этап ${otherIdx + 1}`}
+                          </label>
+                        )
+                      )}
                     </div>
                   )}
                 </div>
