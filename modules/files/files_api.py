@@ -15,6 +15,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from files import storage
+from files.audit import record_audit
 from files.auth import current_user_id
 from files.db import get_session
 from files.models import File as FileModel, FileVersion
@@ -149,6 +150,16 @@ def delete_file(id: UUID, request: Request, db: Session = Depends(get_session)):
     f.deleted_at = datetime.now(timezone.utc)
     f.deleted_by = current_user_id(request)
     f.revision += 1
+    f.state = "deleted"
+    f.deleted_at = datetime.now(timezone.utc)
+    f.deleted_by = current_user_id(request)
+    f.revision += 1
+    record_audit(
+        db, event_type="file.delete", object_type="file",
+        object_id=f.id, action="delete",
+        actor_id=current_user_id(request),
+        correlation_id=getattr(request.state, "request_id", None),
+    )
     db.commit()
     return JSONResponse(status_code=204, content=None)
 

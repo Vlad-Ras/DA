@@ -6,7 +6,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from sqlalchemy import text
 
-from files.api_stubs import router as api_stubs_router
+from files.intake_api import router as intake_router
 from files.files_api import router as files_router
 from files.uploads import router as uploads_router
 from files.config import settings
@@ -57,7 +57,7 @@ def health(request: Request):
     return {"status": "ok"}
 
 
-app.include_router(api_stubs_router)
+app.include_router(intake_router)
 app.include_router(uploads_router)
 app.include_router(files_router)
 
