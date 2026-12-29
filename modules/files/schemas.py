@@ -59,3 +59,11 @@ class UploadOffsetConflict(BaseModel):
     message: str
     requestId: UUID
     offset: int = Field(ge=0, le=5_000_000_000)
+
+class VersionPage(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    data: list[Version]
+    totalItems: int = Field(ge=0)
+    page: int = Field(ge=1)
+    pageSize: int = Field(ge=1, le=100)
+

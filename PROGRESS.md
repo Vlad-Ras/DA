@@ -7,14 +7,9 @@
 3. [x] feat(files): db models + alembic + real /da/migrate + /health checks DB+storage
 4. [x] feat(files): storage backend (local), upload sessions API (create / get / cancel)
 5. [x] feat(files): appendUpload (PATCH с Upload-Offset) + completeUpload (SHA-256, File+FileVersion)
-6. [ ] feat(files): files API (list / get / delete / restore)
-7. [ ] feat(files): versions API (list / get / download / restore)
-8. [ ] feat(files): intake API
-9. [ ] feat(files): D mocks (auth/check + audit/events) + X-Service-Token
-10. [ ] feat(files): idempotency-key middleware
-11. [ ] feat(files): ETag / If-Match middleware
-12. [ ] feat(files): quota + reservation (полноценно; сейчас простая проверка)
-13. [ ] test(files): acceptance scenarios
+6. [x] feat(files): files + versions + download (Range) + restore version
+7. [ ] feat(files): intake + D mocks + audit outbox
+8. [ ] test(files): acceptance scenarios + README
 
 ## Статус API (модуль B)
 

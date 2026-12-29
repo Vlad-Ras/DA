@@ -109,3 +109,18 @@ def move(src_key: str, dst_key: str) -> None:
     dst.parent.mkdir(parents=True, exist_ok=True)
     # os.replace атомарен, если src и dst на одной ФС.
     os.replace(src, dst)
+
+def iter_range(key: str, start: int, length: int, chunk_size: int = 1024 * 1024) -> Iterator[bytes]:
+    """Потоково читает length байт начиная с start."""
+    p = _resolve_safe(key)
+    if not p.is_file():
+        raise StorageError(f"object not found: {key!r}")
+    with p.open("rb") as f:
+        f.seek(start)
+        remaining = length
+        while remaining > 0:
+            buf = f.read(min(chunk_size, remaining))
+            if not buf:
+                break
+            yield buf
+            remaining -= len(buf)
