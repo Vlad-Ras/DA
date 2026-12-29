@@ -1,85 +1,60 @@
 # PROGRESS — модуль B (Files)
 
-## План коммитов (MVP)
+## План коммитов (MVP) — ЗАВЕРШЕНО
 
 1. [x] chore(files): skeleton + /health + /da/health + /da/migrate
-2. [x] feat(files): api stubs — 16 endpoints, 501 Not Implemented
+2. [x] feat(files): stub all 16 module B endpoints with 501
 3. [x] feat(files): db models + alembic + real /da/migrate + /health checks DB+storage
-4. [x] feat(files): storage backend (local), upload sessions API (create / get / cancel)
+4. [x] feat(files): storage backend (local) + upload sessions API (create / get / cancel)
 5. [x] feat(files): appendUpload (PATCH с Upload-Offset) + completeUpload (SHA-256, File+FileVersion)
-6. [x] feat(files): files + versions + download (Range) + restore version
-7. [ ] feat(files): intake + D mocks + audit outbox
-8. [ ] test(files): acceptance scenarios + README
+6. [x] feat(files): files API + versions + download (Range) + restore version
+7. [x] feat(files): intake API + audit outbox
+8. [x] docs(files): README + smoke-tests + PROGRESS finalization
 
-## Статус API (модуль B)
+## Что реализовано (MVP)
 
-Все эндпоинты зарегистрированы, возвращают 501 Not Implemented.
-Контракт: `contracts/openapi.yaml` 0.5.0 — источник истины.
+- 16 эндпоинтов по контракту OpenAPI 0.5.0 (uploads, files, versions, intake)
+- Возобновляемая загрузка: сессии, `Upload-Offset`, `409` при конфликте, 8 МиБ chunk
+- SHA-256 проверка на complete; идемпотентная финализация
+- Версионирование: неизменяемые версии, restore создаёт новую запись
+- HTTP Range (206/416), `ETag` = sha256 версии, `If-Range`
+- ETag файла = `"<revision>"`, `If-Match` (428/412) на DELETE и restore
+- Логическое удаление + restore, `deleted=true` фильтр в listFiles
+- Квоты при `POST /uploads` (507 при превышении)
+- audit_outbox: `record_audit` в upload.create и file.delete
+- Health-check: `/health` проверяет БД и `DA_FILES_ROOT` (503 при недоступности)
 
-| operationId | Method | Path |
-|---|---|---|
-| createUpload | POST | /api/v1/uploads |
-| getUpload | GET | /api/v1/uploads/{id} |
-| appendUpload | PATCH | /api/v1/uploads/{id} |
-| cancelUpload | DELETE | /api/v1/uploads/{id} |
-| completeUpload | POST | /api/v1/uploads/{id}/complete |
-| listFiles | GET | /api/v1/files |
-| getFile | GET | /api/v1/files/{id} |
-| deleteFile | DELETE | /api/v1/files/{id} |
-| listVersions | GET | /api/v1/files/{id}/versions |
-| getVersion | GET | /api/v1/files/{id}/versions/{versionId} |
-| downloadVersion | GET | /api/v1/files/{id}/versions/{versionId}/download |
-| restoreVersion | POST | /api/v1/files/{id}/versions/{versionId}/restore |
-| restoreFile | POST | /api/v1/files/{id}/restore |
-| listIntake | GET | /api/v1/intake |
-| getIntake | GET | /api/v1/intake/{id} |
-| assignIntake | PUT | /api/v1/intake/{id}/assignment |
+## Что НЕ реализовано (TODO, вне MVP)
+
+- **B-10 (полная)**: авторизация через D `/internal/v1/auth/check`.
+  Сейчас dev-auth по `X-User-Id` (заглушка для отладки).
+- **B-13**: импорт вложений из почты — доп. функция.
+- **B-04, B-05, B-11**: папки, массовые операции, предпросмотр — доп. функции.
+- **B-16 (доставка)**: события в `audit_outbox`, но фоновый воркер доставки в D
+  не написан.
+- **B-17**: веб-компоненты (фронт делает A/C).
+- **B-19/B-20**: резервное копирование — инфраструктура (deploy/).
+- **B-12 (расширенный)**: поиск по name/type/date/author — только listFiles
+  с `orderId`, `deleted`, пагинацией.
+- **Idempotency-Key**: проверяется наличие (400), но полный dedup по ключу
+  не реализован. Повтор по state — идемпотентен.
 
 ## Принятые решения
 
-- Стек: Python 3.12, FastAPI, PostgreSQL, SQLAlchemy 2.0, Alembic.
-- Контракт: `contracts/openapi.yaml` 0.5.0.
-- Код модуля B: `files/`.
+- Стек: Python 3.12, FastAPI, PostgreSQL 17, SQLAlchemy 2.0, Alembic.
+- Контракт: `contracts/openapi.yaml` 0.5.0 — источник истины.
+- Код: `modules/files/` (после интеграции `1b5ce39`).
 - Сервис compose: `files`, порт 8080.
-- Healthcheck: `/da/health` → `GET http://127.0.0.1:8080/health`.
-- Migrate: `/da/migrate` (entrypoint сервиса `files-migrate`).
-- DB: da_files / schema da_files (миграции под da_files_migrate).
-- Storage: `DA_FILES_ROOT=/data/files` (bind с `/mnt/storage/da/files`).
-- Квота: `DA_FILE_QUOTA_BYTES` (default 30 GiB).
-- A и D — моки в dev/test.
-- Ветка разработки: `develop` через PR из `feature/files`.
-- Заглушки API возвращают 501 с телом `{code, message, correlationId}`.
-- `Error.requestId` (uuid), не `correlationId`. Заголовки `X-Correlation-Id` / `X-Request-Id` тоже отдаём.
-- `Upload.state`: pending | complete | cancelled | failed (по контракту).
-- `Version.name`, `mediaType`, `source`, nullable `authorId` — по контракту.
-- `File.revision` (ETag) в JSON не выводится; `File.deleted` = `state != 'active'`.
-- `audit_outbox` заведён в схеме (задел под B-16).
-- Storage: локальный бэкенд `modules/files/storage.py`.
-  Ключи: `uploads/{session_id}`, `permanent/{version_id}` — генерирует сервер.
-  Валидация ключа: без абсолютных путей, `..`, выхода из root через симлинки.
-- Dev-auth: `X-User-Id` header или фиксированный UUID (`modules/files/auth.py`).
-  TODO: D `/internal/v1/auth/check` с X-Service-Token + Bearer.
-- `maxChunkSize = 8388608` (8 МиБ) — константа, по контракту.
-- `Upload` TTL = 24 часа (константа `UPLOAD_TTL_HOURS`).
-- Квота в `create_upload`: сумма `size` pending-сессий + size новой ≤ `DA_FILE_QUOTA_BYTES`.
-- `POST /uploads` (201) возвращает `Location` и `Upload-Offset: 0`.
-- `GET /uploads/{id}` (200) возвращает `Upload-Offset`.
-- `DELETE /uploads/{id}` (204) идемпотентен: повторный вызов на cancelled → 204;
-  на complete → 409.
-- PATCH /uploads: optimistic locking через `UPDATE ... WHERE offset = expected`;
-  неверный offset → 409 UploadOffsetConflict + заголовок `Upload-Offset`.
-- PATCH /uploads: лимит `maxChunkSize` (8 МиБ) за запрос; `offset + total ≤ size`.
-- completeUpload: `SELECT ... FOR UPDATE` на session; идемпотентен
-  (повтор на complete → 200 с тем же результатом).
-- completeUpload: копирует temp → permanent (`permanent/{version_id}`)
-  с одновременным SHA-256; несоответствие → 422, объект удаляется.
-- completeUpload: новый файл → File(state=active, revision=1) + FileVersion(number=1);
-  для target_file_id → FileVersion(number=max+1), File.revision += 1.
-- temp-файл удаляется после успешного complete; при ошибке — permanent удаляется.
+- Healthcheck: `/da/health` → `/health` (строгий, 503 при недоступности).
+- Migrate: `/da/migrate apply` → `alembic upgrade head`.
+- DB: `da_files` / schema `da_files`.
+- Storage: `DA_FILES_ROOT=/data/files`, ключи `uploads/{sid}`, `permanent/{vid}`.
+- ETag файла = `"<revision>"`; ETag версии = `"<sha256>"`.
+- Ошибки: `Error {code, message, requestId, details?}` (requestId — валидный UUID).
+- Dev-auth: `X-User-Id` header (заглушка).
 
+## Известные ограничения
 
-## Открытые вопросы
-
-- Какой путь gateway использует для B (проверено: `/health` работает на `da.roften.ru/health`).
-- Схемы из `components.schemas`: Upload, UploadInput, UploadOffsetConflict,
-  File, Version, Intake, Error, AccessCheck, DeferredUserAuditInput, AuditInput.
+- `GET /uploads/{id}` не отдаёт ETag (есть в контракте, не критично для MVP).
+- Полнотекстовый поиск и OCR — вне MVP (B-12).
+- Аудит-события пишутся в outbox, но не доставляются (воркер — TODO).
