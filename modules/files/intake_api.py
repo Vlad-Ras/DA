@@ -14,6 +14,7 @@ from files.auth import current_user_kind
 from files.db import get_session
 from files.models import File as FileModel, FileVersion
 from files.schemas import Error
+from files.d_auth import ensure_order_access
 
 router = APIRouter(prefix="/api/v1", tags=["B"])
 
@@ -117,6 +118,11 @@ def assign_intake(
 ):
     if current_user_kind(request) not in ("employee", "administrator"):
         return _error(request, 403, "FORBIDDEN", "internal user only")
+
+    err = ensure_order_access(request, body.orderId)
+    if err is not None:
+        return err
+    
     f = db.execute(
         select(FileModel).where(FileModel.id == id).with_for_update()
     ).scalar_one_or_none()

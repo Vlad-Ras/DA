@@ -1,30 +1,37 @@
-"""Авторизация: пока dev-заглушка. TODO: интеграция с D /internal/v1/auth/check."""
+"""Авторизация: userId из request.state (заполняет d_auth middleware)."""
 from __future__ import annotations
 
 from uuid import UUID
 
 from fastapi import Request
 
-# TODO: заменить на реальную проверку через D (X-Service-Token + Bearer).
+from files.config import settings
+
 _DEV_USER = UUID("00000000-0000-0000-0000-000000000001")
 
 
 def current_user_id(request: Request) -> UUID:
-    """Возвращает id текущего пользователя.
+    """userId из D (после middleware) или dev-fallback."""
+    state_user = getattr(request.state, "user_id", None)
+    if state_user:
+        return UUID(str(state_user))
 
-    В dev-режиме: берём из X-User-Id, иначе фиксированный dev-пользователь.
-    После интеграции с D: Authorization Bearer + X-Service-Token → /internal/v1/auth/check.
-    """
-    raw = request.headers.get("X-User-Id")
-    if raw:
-        try:
-            return UUID(raw)
-        except ValueError:
-            pass
+    if settings.da_auth_dev_mode:
+        raw = request.headers.get("X-User-Id")
+        if raw:
+            try:
+                return UUID(raw)
+            except ValueError:
+                pass
+        return _DEV_USER
+
     return _DEV_USER
 
 
 def current_user_kind(request: Request) -> str:
     """Тип пользователя: employee | client | partner | administrator.
-    Пока всегда employee. TODO: из ответа D."""
+
+    TODO: получать из D /api/v1/auth/me. Пока всегда employee —
+    D уже проверил permission через /auth/check.
+    """
     return "employee"

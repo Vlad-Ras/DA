@@ -6,6 +6,8 @@ class Settings(BaseSettings):
 
     model_config = SettingsConfigDict(case_sensitive=False, extra="ignore")
 
+    da_auth_dev_mode: bool = False  # True — пропускать без Bearer (X-User-Id) 
+    
     # PostgreSQL (роль da_files, схема da_files)
     da_db_host: str = "db"
     da_db_port: int = 5432

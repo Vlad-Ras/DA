@@ -20,7 +20,7 @@ from files.auth import current_user_id
 from files.db import get_session
 from files.models import File as FileModel, FileVersion
 from files.schemas import Error, File, FilePage, Version, VersionPage
-
+from files.d_auth import ensure_order_access 
 router = APIRouter(prefix="/api/v1", tags=["B"])
 
 
@@ -121,6 +121,9 @@ def get_file(id: UUID, request: Request, db: Session = Depends(get_session)):
     f = db.get(FileModel, id)
     if f is None or f.state == "deleted" or f.current_version_id is None:
         return _error(request, 404, "NOT_FOUND", "file not found")
+    err = ensure_order_access(request, f.order_id)    
+    if err is not None:
+        return err
     v = db.get(FileVersion, f.current_version_id)
     if v is None:
         return _error(request, 404, "NOT_FOUND", "file not found")
@@ -142,6 +145,10 @@ def delete_file(id: UUID, request: Request, db: Session = Depends(get_session)):
     if f.state == "deleted":
         db.rollback()
         return JSONResponse(status_code=204, content=None)
+    err = ensure_order_access(request, f.order_id)
+    if err is not None:
+        db.rollback()
+        return err
     im_err = _check_if_match(request, f)
     if im_err is not None:
         db.rollback()
@@ -184,6 +191,10 @@ def restore_file(id: UUID, request: Request, db: Session = Depends(get_session))
             content=_to_file(f, v).model_dump(mode="json"),
             headers={"ETag": _etag(f.revision)},
         )
+    err = ensure_order_access(request, f.order_id)
+    if err is not None:
+        db.rollback()
+        return err
     im_err = _check_if_match(request, f)
     if im_err is not None:
         db.rollback()
@@ -217,6 +228,9 @@ def list_versions(
     f = db.get(FileModel, id)
     if f is None:
         return _error(request, 404, "NOT_FOUND", "file not found")
+    err = ensure_order_access(request, f.order_id)
+    if err is not None:
+        return err
     total = db.execute(
         select(func.count()).select_from(FileVersion).where(FileVersion.file_id == id)
     ).scalar_one()
@@ -247,6 +261,9 @@ def get_version(
     v = db.get(FileVersion, versionId)
     if v is None or v.file_id != id:
         return _error(request, 404, "NOT_FOUND", "version not found")
+    err = ensure_order_access(request, f.order_id)
+    if err is not None:
+        return err
     return JSONResponse(
         status_code=200,
         content=_to_version(v).model_dump(mode="json"),
@@ -299,7 +316,9 @@ def download_version(
     v = db.get(FileVersion, versionId)
     if v is None or v.file_id != id:
         return _error(request, 404, "NOT_FOUND", "version not found")
-
+    err = ensure_order_access(request, f.order_id)
+    if err is not None:
+        return err
     size = v.size
     etag = _vid_etag(v.sha256)
     base_headers = {
@@ -361,6 +380,11 @@ def restore_version(
         db.rollback()
         return _error(request, 404, "NOT_FOUND", "file not found")
 
+    err = ensure_order_access(request, f.order_id)
+    if err is not None:
+        db.rollback()
+        return err
+    
     im_err = _check_if_match(request, f)
     if im_err is not None:
         db.rollback()

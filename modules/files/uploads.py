@@ -22,6 +22,8 @@ from files.config import settings
 from files.db import get_session
 from files.models import File, FileVersion, UploadSession
 from files.schemas import Error, Upload, UploadInput, UploadOffsetConflict
+from files.d_auth import ensure_order_access
+
 
 router = APIRouter(prefix="/api/v1", tags=["B"])
 
@@ -80,6 +82,10 @@ def create_upload(
     user_id = current_user_id(request)
     user_kind = current_user_kind(request)
 
+    err = ensure_order_access(request, body.orderId)
+    if err is not None:
+        return err
+    
     if body.source == "email":
         return _error(request, 422, "VALIDATION_ERROR",
                       "source=email is reserved for email import")
@@ -198,6 +204,10 @@ async def append_upload(
     if expected_offset != session_row.offset:
         return _offset_conflict(request, session_row.offset)
 
+    err = ensure_order_access(request, session_row.order_id)
+    if err is not None:
+        return err
+    
     # capture values before streaming
     current_offset = session_row.offset
     max_chunk_size = session_row.max_chunk_size
@@ -338,6 +348,10 @@ def complete_upload(
             request, 422, "VALIDATION_ERROR",
             f"size mismatch: got {session_row.offset}, expected {session_row.size}",
         )
+
+    err = ensure_order_access(request, session_row.order_id)
+    if err is not None:
+        return err
 
     temp_key = session_row.temp_key
     if not storage.exists(temp_key):

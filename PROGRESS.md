@@ -10,6 +10,7 @@
 6. [x] feat(files): files API + versions + download (Range) + restore version
 7. [x] feat(files): intake API + audit outbox
 8. [x] docs(files): README + smoke-tests + PROGRESS finalization
+9. [x] feat(files): D authorization middleware (/internal/v1/auth/check) + membership checks
 
 ## Что реализовано (MVP)
 
@@ -52,6 +53,22 @@
 - ETag файла = `"<revision>"`; ETag версии = `"<sha256>"`.
 - Ошибки: `Error {code, message, requestId, details?}` (requestId — валидный UUID).
 - Dev-auth: `X-User-Id` header (заглушка).
+- **Авторизация**: middleware `d_auth_middleware` вызывает D `/internal/v1/auth/check`
+  с `X-Service-Token` (DA_INTERNAL_TOKEN) + `Authorization: Bearer`.
+  Permission — из маппинга (method, path) → OpenAPI `x-required-permission`.
+  objectId — из path, orderId — из query (для listFiles) или null.
+  Ответ D: 200 {allowed, userId} → userId в request.state; allowed=false → 403;
+  401 → 401; D недоступен → 503 (fail closed).
+- **Membership**: `ensure_order_access(request, order_id)` — второй вызов D
+  для конкретного файла (orderId из БД). Кэшируется в request.state.
+  Вызывается в getFile, deleteFile, restoreFile, listVersions, getVersion,
+  downloadVersion, restoreVersion, createUpload, appendUpload, completeUpload,
+  assignIntake.
+- **Dev-mode**: `DA_AUTH_DEV_MODE=true` — пропускать без Authorization.
+  По умолчанию false.
+- **listFiles без orderId**: возвращает все файлы, если есть files.read.
+  Фильтрация по доступным заказам для внешних — TODO (D не отдаёт список
+  доступных orderId).
 
 ## Известные ограничения
 
