@@ -21,46 +21,6 @@ def _not_implemented(request: Request) -> JSONResponse:
         request, "NOT_IMPLEMENTED", "Endpoint is not implemented yet", 501
     )
 
-@router.get("/files")
-async def list_files(request: Request):
-    return _not_implemented(request)
-
-
-@router.get("/files/{id}")
-async def get_file(id: str, request: Request):
-    return _not_implemented(request)
-
-
-@router.delete("/files/{id}")
-async def delete_file(id: str, request: Request):
-    return _not_implemented(request)
-
-
-@router.get("/files/{id}/versions")
-async def list_versions(id: str, request: Request):
-    return _not_implemented(request)
-
-
-@router.get("/files/{id}/versions/{versionId}")
-async def get_version(id: str, versionId: str, request: Request):
-    return _not_implemented(request)
-
-
-@router.get("/files/{id}/versions/{versionId}/download")
-async def download_version(id: str, versionId: str, request: Request):
-    return _not_implemented(request)
-
-
-@router.post("/files/{id}/versions/{versionId}/restore")
-async def restore_version(id: str, versionId: str, request: Request):
-    return _not_implemented(request)
-
-
-@router.post("/files/{id}/restore")
-async def restore_file(id: str, request: Request):
-    return _not_implemented(request)
-
-
 @router.get("/intake")
 async def list_intake(request: Request):
     return _not_implemented(request)
