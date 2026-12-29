@@ -17,10 +17,11 @@ from sqlalchemy.orm import Session
 from files import storage
 from files.audit import record_audit
 from files.auth import current_user_id
+from files.d_auth import ensure_order_access 
 from files.db import get_session
 from files.models import File as FileModel, FileVersion
 from files.schemas import Error, File, FilePage, Version, VersionPage
-from files.d_auth import ensure_order_access 
+
 router = APIRouter(prefix="/api/v1", tags=["B"])
 
 
@@ -145,27 +146,39 @@ def delete_file(id: UUID, request: Request, db: Session = Depends(get_session)):
     if f.state == "deleted":
         db.rollback()
         return JSONResponse(status_code=204, content=None)
+
+    # membership — проверка доступа к заказу
     err = ensure_order_access(request, f.order_id)
     if err is not None:
         db.rollback()
         return err
+
     im_err = _check_if_match(request, f)
     if im_err is not None:
         db.rollback()
         return im_err
+
+    # B-14: при недоступности A отложить очистку связанного с заказом файла
+    if f.order_id is not None:
+        from files.d_auth import ensure_a_reachable
+        if not ensure_a_reachable():
+            db.rollback()
+            return _error(
+                request, 503, "SERVICE_UNAVAILABLE",
+                "module A unavailable, deletion postponed",
+            )
+
     f.state = "deleted"
     f.deleted_at = datetime.now(timezone.utc)
     f.deleted_by = current_user_id(request)
     f.revision += 1
-    f.state = "deleted"
-    f.deleted_at = datetime.now(timezone.utc)
-    f.deleted_by = current_user_id(request)
-    f.revision += 1
+    from files.audit import record_audit
     record_audit(
         db, event_type="file.delete", object_type="file",
         object_id=f.id, action="delete",
         actor_id=current_user_id(request),
         correlation_id=getattr(request.state, "request_id", None),
+        extra={"order_id": str(f.order_id) if f.order_id else None},
     )
     db.commit()
     return JSONResponse(status_code=204, content=None)

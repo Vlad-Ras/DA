@@ -24,11 +24,23 @@
 - Квоты при `POST /uploads` (507 при превышении)
 - audit_outbox: `record_audit` в upload.create и file.delete
 - Health-check: `/health` проверяет БД и `DA_FILES_ROOT` (503 при недоступности)
+- **B-10 (авторизация через D)**: middleware `d_auth_middleware` вызывает
+  D `/internal/v1/auth/check` с `X-Service-Token` + `Bearer`. Permission —
+  из маппинга (method, path) → `x-required-permission`. 401 без Bearer,
+  403 при `allowed=false`, 503 при недоступности D (fail closed).
+- **B-10 (membership)**: `ensure_order_access(request, order_id)` — второй
+  вызов D для конкретного файла (orderId из БД). Кэшируется в `request.state`.
+  Вызывается в getFile, deleteFile, restoreFile, listVersions, getVersion,
+  downloadVersion, restoreVersion, createUpload, appendUpload, completeUpload,
+  assignIntake.
+- **B-14 (защита связанных файлов)**: при `DELETE /files/{id}` для файла с
+  `order_id != null` проверяется доступность A (`DA_CORE_URL/health`);
+  при недоступности A — 503, удаление отложено (fail closed).
+- **B-09**: связи с этапами — зона A (`DocumentLink`); B предоставляет
+  стабильные UUID файлов/версий и `order_id`, не дублирует `stage_id`.
 
 ## Что НЕ реализовано (TODO, вне MVP)
 
-- **B-10 (полная)**: авторизация через D `/internal/v1/auth/check`.
-  Сейчас dev-auth по `X-User-Id` (заглушка для отладки).
 - **B-13**: импорт вложений из почты — доп. функция.
 - **B-04, B-05, B-11**: папки, массовые операции, предпросмотр — доп. функции.
 - **B-16 (доставка)**: события в `audit_outbox`, но фоновый воркер доставки в D
@@ -39,6 +51,12 @@
   с `orderId`, `deleted`, пагинацией.
 - **Idempotency-Key**: проверяется наличие (400), но полный dedup по ключу
   не реализован. Повтор по state — идемпотентен.
+- **B-14 (полная)**: проверка, что файл не используется в активных этапах
+  (DocumentLink в A), не реализована — требует API от A «список документов
+  по файлу/версии». Сейчас защита — только fail-closed при недоступности A.
+- **B-10 (kind)**: `current_user_kind` всегда "employee" — D при `/auth/check`
+  проверяет permission, но kind не отдаёт. Полная семантика kind (client/partner)
+  для intake требует отдельного вызова D `/api/v1/auth/me`.
 
 ## Принятые решения
 
@@ -52,7 +70,6 @@
 - Storage: `DA_FILES_ROOT=/data/files`, ключи `uploads/{sid}`, `permanent/{vid}`.
 - ETag файла = `"<revision>"`; ETag версии = `"<sha256>"`.
 - Ошибки: `Error {code, message, requestId, details?}` (requestId — валидный UUID).
-- Dev-auth: `X-User-Id` header (заглушка).
 - **Авторизация**: middleware `d_auth_middleware` вызывает D `/internal/v1/auth/check`
   с `X-Service-Token` (DA_INTERNAL_TOKEN) + `Authorization: Bearer`.
   Permission — из маппинга (method, path) → OpenAPI `x-required-permission`.
@@ -64,12 +81,13 @@
   Вызывается в getFile, deleteFile, restoreFile, listVersions, getVersion,
   downloadVersion, restoreVersion, createUpload, appendUpload, completeUpload,
   assignIntake.
-- **Dev-mode**: `DA_AUTH_DEV_MODE=true` — пропускать без Authorization.
-  По умолчанию false.
+- **Dev-mode**: `DA_AUTH_DEV_MODE=true` — пропускать без Authorization
+  (используется X-User-Id для отладки). По умолчанию false (prod — D-auth).
 - **listFiles без orderId**: возвращает все файлы, если есть files.read.
   Фильтрация по доступным заказам для внешних — TODO (D не отдаёт список
   доступных orderId).
 
+  
 ## Известные ограничения
 
 - `GET /uploads/{id}` не отдаёт ETag (есть в контракте, не критично для MVP).
