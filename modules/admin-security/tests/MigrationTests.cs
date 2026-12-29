@@ -1,4 +1,4 @@
-﻿using System.Text.RegularExpressions;
+using System.Text.RegularExpressions;
 using Xunit;
 
 public class MigrationTests
@@ -74,7 +74,7 @@ public class MigrationTests
 
         var sql = reader.ReadToEnd();
 
-        Assert.Contains("CREATE SCHEMA IF NOT EXISTS", sql);
+        Assert.DoesNotContain("CREATE SCHEMA IF NOT EXISTS", sql);
         Assert.Contains("CREATE TABLE IF NOT EXISTS", sql);
         Assert.Contains("ON CONFLICT (code) DO NOTHING", sql);
     }

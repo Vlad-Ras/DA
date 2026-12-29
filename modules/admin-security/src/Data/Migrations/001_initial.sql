@@ -1,4 +1,3 @@
-﻿CREATE SCHEMA IF NOT EXISTS admin_security;
 
 CREATE TABLE IF NOT EXISTS admin_security.permissions (
     code VARCHAR(64) PRIMARY KEY,

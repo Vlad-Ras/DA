@@ -1,9 +1,12 @@
-﻿using System.Security.Cryptography;
+using System.Security.Cryptography;
+using System.Text;
 using Npgsql;
 
 public static class IdentityEndpoints
 {
     private static readonly TimeSpan SessionLifetime = TimeSpan.FromHours(8);
+    private static readonly TimeSpan LoginWindow = TimeSpan.FromMinutes(15);
+    private const int LoginFailureLimit = 5;
 
     public static void MapIdentityEndpoints(this WebApplication app)
     {
@@ -23,6 +26,10 @@ public static class IdentityEndpoints
             string.IsNullOrEmpty(request.Password))
             return Results.BadRequest();
 
+        var loginKey = CreateLoginAttemptKey(request.Login);
+        if (await IsLoginBlockedAsync(db, loginKey, cancellationToken))
+            return Results.StatusCode(StatusCodes.Status429TooManyRequests);
+
         const string sql = """
             SELECT id, login, display_name, password_hash, kind, enabled
             FROM admin_security.users
@@ -37,7 +44,13 @@ public static class IdentityEndpoints
             await command.ExecuteReaderAsync(cancellationToken);
 
         if (!await reader.ReadAsync(cancellationToken))
-            return Results.Unauthorized();
+        {
+            await reader.CloseAsync();
+            var blocked = await RegisterLoginFailureAsync(db, loginKey, cancellationToken);
+            return blocked
+                ? Results.StatusCode(StatusCodes.Status429TooManyRequests)
+                : Results.Unauthorized();
+        }
 
         var user = new UserData(
             reader.GetGuid(0),
@@ -52,7 +65,14 @@ public static class IdentityEndpoints
         if (!user.Enabled ||
             !AdminSecurity.Security.PasswordSecurity.Verify(
                 request.Password, user.PasswordHash))
-            return Results.Unauthorized();
+        {
+            var blocked = await RegisterLoginFailureAsync(db, loginKey, cancellationToken);
+            return blocked
+                ? Results.StatusCode(StatusCodes.Status429TooManyRequests)
+                : Results.Unauthorized();
+        }
+
+        await ResetLoginAttemptsAsync(db, loginKey, cancellationToken);
 
         var token = AdminSecurity.Security.SessionTokenSecurity.CreateToken();
         var tokenHash =
@@ -286,6 +306,88 @@ public static class IdentityEndpoints
         return permissions;
     }
 
+    private static string CreateLoginAttemptKey(string login)
+    {
+        var normalized = login.Trim().ToUpperInvariant();
+        var bytes = Encoding.UTF8.GetBytes(normalized);
+        return Convert.ToHexString(SHA256.HashData(bytes));
+    }
+
+    private static async Task<bool> IsLoginBlockedAsync(
+        NpgsqlDataSource db,
+        string loginKey,
+        CancellationToken cancellationToken)
+    {
+        await using var command = db.CreateCommand("""
+            SELECT EXISTS (
+                SELECT 1
+                FROM admin_security.login_attempts
+                WHERE login_key = @login_key
+                  AND blocked_until > NOW()
+            );
+            """);
+
+        command.Parameters.AddWithValue("login_key", loginKey);
+
+        return (bool)(await command.ExecuteScalarAsync(cancellationToken))!;
+    }
+
+    private static async Task<bool> RegisterLoginFailureAsync(
+        NpgsqlDataSource db,
+        string loginKey,
+        CancellationToken cancellationToken)
+    {
+        await using var command = db.CreateCommand("""
+            INSERT INTO admin_security.login_attempts
+                (login_key, failed_count, window_started_at, blocked_until)
+            VALUES
+                (@login_key, 1, NOW(), NULL)
+            ON CONFLICT (login_key) DO UPDATE
+            SET
+                failed_count = CASE
+                    WHEN admin_security.login_attempts.window_started_at
+                         <= NOW() - (@window_minutes * INTERVAL '1 minute')
+                    THEN 1
+                    ELSE admin_security.login_attempts.failed_count + 1
+                END,
+                window_started_at = CASE
+                    WHEN admin_security.login_attempts.window_started_at
+                         <= NOW() - (@window_minutes * INTERVAL '1 minute')
+                    THEN NOW()
+                    ELSE admin_security.login_attempts.window_started_at
+                END,
+                blocked_until = CASE
+                    WHEN admin_security.login_attempts.window_started_at
+                         <= NOW() - (@window_minutes * INTERVAL '1 minute')
+                    THEN NULL
+                    WHEN admin_security.login_attempts.failed_count + 1 >= @failure_limit
+                    THEN NOW() + (@window_minutes * INTERVAL '1 minute')
+                    ELSE admin_security.login_attempts.blocked_until
+                END
+            RETURNING blocked_until > NOW();
+            """);
+
+        command.Parameters.AddWithValue("login_key", loginKey);
+        command.Parameters.AddWithValue("window_minutes", LoginWindow.TotalMinutes);
+        command.Parameters.AddWithValue("failure_limit", LoginFailureLimit);
+
+        return (bool)(await command.ExecuteScalarAsync(cancellationToken))!;
+    }
+
+    private static async Task ResetLoginAttemptsAsync(
+        NpgsqlDataSource db,
+        string loginKey,
+        CancellationToken cancellationToken)
+    {
+        await using var command = db.CreateCommand("""
+            DELETE FROM admin_security.login_attempts
+            WHERE login_key = @login_key;
+            """);
+
+        command.Parameters.AddWithValue("login_key", loginKey);
+
+        await command.ExecuteNonQueryAsync(cancellationToken);
+    }
     private sealed record UserData(
         Guid Id,
         string Login,

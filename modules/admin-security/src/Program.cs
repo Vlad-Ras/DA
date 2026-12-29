@@ -10,13 +10,13 @@ if (args.Length > 0 && !isHealthCommand && !isMigrateCommand)
         "Supported commands: health, migrate apply.");
 }
 
-// Команды контейнера не передаём в конфигурацию ASP.NET.
 var builder = WebApplication.CreateBuilder(
     isHealthCommand || isMigrateCommand
         ? Array.Empty<string>()
         : args);
 
 builder.Services.AddEndpointsApiExplorer();
+builder.Services.AddHttpClient();
 builder.Services.AddSwaggerGen();
 
 var isDevelopment = builder.Environment.IsDevelopment();
@@ -62,14 +62,26 @@ builder.Services.AddSingleton<MigrationRunner>();
 
 var app = builder.Build();
 
+app.Use(async (context, next) =>
+{
+    var path = context.Request.Path;
+    if (path.StartsWithSegments("/api/v1/auth") ||
+        path.StartsWithSegments("/internal/v1"))
+    {
+        context.Response.Headers.CacheControl = "no-store";
+        context.Response.Headers.Pragma = "no-cache";
+    }
+    await next();
+});
+
 app.MapIdentityEndpoints();
+app.MapInternalSecurityEndpoints();
 app.MapUserEndpoints();
 app.MapRoleEndpoints();
 app.MapAuditEndpoints();
 app.MapMailSettingsEndpoints();
 app.MapBackupEndpoints();
 
-// Режим проверки готовности контейнера.
 if (isHealthCommand)
 {
     var healthCheck =
@@ -80,7 +92,6 @@ if (isHealthCommand)
     return isReady ? 0 : 1;
 }
 
-// Режим применения миграций.
 if (isMigrateCommand)
 {
     var migrationRunner =
