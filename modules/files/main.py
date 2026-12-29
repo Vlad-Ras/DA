@@ -1,4 +1,7 @@
 import os
+import asyncio
+
+from contextlib import asynccontextmanager
 from pathlib import Path
 from uuid import UUID, uuid4
 
@@ -12,10 +15,25 @@ from files.uploads import router as uploads_router
 from files.config import settings
 from files.db import engine
 from files.d_auth import d_auth_middleware
+from files.audit_worker import audit_worker_loop
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    task = asyncio.create_task(audit_worker_loop())
+    try:
+        yield
+    finally:
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
 
 app = FastAPI(
     title="DA Files (module B)",
     version="0.5.0",
+    lifespan=lifespan,
 )
 
 app.middleware("http")(d_auth_middleware)

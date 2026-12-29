@@ -217,6 +217,15 @@ def restore_file(id: UUID, request: Request, db: Session = Depends(get_session))
     f.deleted_by = None
     f.delete_reason = None
     f.revision += 1
+    
+    record_audit(
+    db, event_type="file.restore", object_type="file",
+    object_id=f.id, action="restore",
+    actor_id=current_user_id(request),
+    correlation_id=getattr(request.state, "request_id", None),
+    extra={"order_id": str(f.order_id) if f.order_id else None},
+    
+    )
     db.commit()
     v = db.get(FileVersion, f.current_version_id) if f.current_version_id else None
     if v is None:

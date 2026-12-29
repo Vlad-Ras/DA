@@ -24,7 +24,6 @@ from files.models import File, FileVersion, UploadSession
 from files.schemas import Error, Upload, UploadInput, UploadOffsetConflict
 from files.d_auth import ensure_order_access
 
-
 router = APIRouter(prefix="/api/v1", tags=["B"])
 
 MAX_CHUNK_SIZE = 8_388_608  # 8 МиБ
@@ -442,6 +441,14 @@ def complete_upload(
         session_row.sha256_actual = actual_sha
         session_row.result_file_id = file_row.id
         session_row.result_version_id = version_id
+
+        record_audit(
+        db, event_type="file.version.create", object_type="version",
+        object_id=version_id, action="create",
+        actor_id=user_id,
+        correlation_id=getattr(request.state, "request_id", None),
+        extra={"file_id": str(file_row.id), "order_id": str(session_row.order_id) if session_row.order_id else None},
+        )
 
         db.commit()
     except Exception as exc:
