@@ -173,3 +173,14 @@ async def ensure_order_access(request: Request, order_id: UUID | None) -> JSONRe
     if not allowed:
         return _error(request, 403, "FORBIDDEN", "access denied")
     return None
+
+def ensure_a_reachable() -> bool:
+    """Проверка доступности A (core-web). Нужна для B-14: при недоступности A
+    физическая/логическая очистка связанного с заказом файла откладывается.
+    """
+    try:
+        with httpx.Client(timeout=2.0) as client:
+            resp = client.get(f"{settings.da_core_url}/health")
+        return resp.status_code == 200
+    except httpx.HTTPError:
+        return False
