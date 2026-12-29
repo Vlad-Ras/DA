@@ -2,6 +2,9 @@ import type {
   ApiFile,
   AuditItem,
   CommentItem,
+  DocumentApprovals,
+  DocumentLink,
+  DocumentLinkInput,
   FileVersion,
   HistoryItem,
   IntakeItem,
@@ -434,6 +437,48 @@ export class ApiClient {
 
   listOrderComments(id: string) {
     return this.request<Page<CommentItem>>(`/api/v1/orders/${encodeURIComponent(id)}/comments?page=1&pageSize=100`);
+  }
+
+  listOrderDocuments(orderId: string) {
+    return this.request<Page<DocumentLink>>(`/api/v1/orders/${encodeURIComponent(orderId)}/documents?page=1&pageSize=100`);
+  }
+
+  createOrderDocument(orderId: string, input: DocumentLinkInput, idempotencyKey: string = crypto.randomUUID()) {
+    return this.requestWithMeta<DocumentLink>(`/api/v1/orders/${encodeURIComponent(orderId)}/documents`, {
+      method: 'POST',
+      headers: { 'Idempotency-Key': idempotencyKey },
+      body: JSON.stringify(input)
+    });
+  }
+
+  reconcileOrderDocument(orderId: string, linkId: string) {
+    return this.requestWithMeta<DocumentLink>(
+      `/api/v1/orders/${encodeURIComponent(orderId)}/documents/${encodeURIComponent(linkId)}/reconcile`,
+      { method: 'POST' }
+    );
+  }
+
+  listDocumentApprovals(orderId: string, linkId: string) {
+    return this.request<DocumentApprovals>(
+      `/api/v1/orders/${encodeURIComponent(orderId)}/documents/${encodeURIComponent(linkId)}/approvals`
+    );
+  }
+
+  approveDocumentVersion(
+    orderId: string,
+    linkId: string,
+    input: { versionId: string; decision: 'approved' | 'rejected'; reason?: string | null },
+    etag: string,
+    idempotencyKey: string = crypto.randomUUID()
+  ) {
+    return this.requestWithMeta<DocumentLink>(
+      `/api/v1/orders/${encodeURIComponent(orderId)}/documents/${encodeURIComponent(linkId)}/approvals`,
+      {
+        method: 'POST',
+        headers: { 'Idempotency-Key': idempotencyKey, 'If-Match': etag },
+        body: JSON.stringify(input)
+      }
+    );
   }
 
   createComment(id: string, text: string, visibility: Visibility) {
