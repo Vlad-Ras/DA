@@ -181,6 +181,51 @@ export interface ApiFile {
   currentVersion: FileVersion;
 }
 
+export type DocumentCategory = 'initial' | 'working' | 'partner' | 'final' | 'other';
+export type DocumentApprovalMode = 'none' | 'employee' | 'client' | 'both';
+export type DocumentAudience = 'internal' | 'client' | 'partner';
+
+export interface DocumentLink {
+  id: string;
+  fileId: string;
+  versionId: string;
+  stageId?: string | null;
+  category: DocumentCategory;
+  group?: string | null;
+  required: boolean;
+  audiences?: DocumentAudience[];
+  approvalMode: DocumentApprovalMode;
+  state: 'pending' | 'active' | 'retired' | 'cancelled';
+  name: string | null;
+  size: number | null;
+  sha256: string | null;
+  revision: number;
+}
+
+export interface DocumentLinkInput {
+  fileId: string;
+  versionId: string;
+  stageId?: string | null;
+  category: DocumentCategory;
+  required?: boolean;
+  audiences: DocumentAudience[];
+  approvalMode?: DocumentApprovalMode;
+}
+
+export interface DocumentApproval {
+  id: string;
+  role: 'employee' | 'client';
+  actorId: string;
+  decision: 'approved' | 'rejected';
+  reason?: string | null;
+  createdAt: string;
+}
+
+export interface DocumentApprovals {
+  satisfied: boolean;
+  data: DocumentApproval[];
+}
+
 export interface UploadSession {
   id: string;
   offset: number;

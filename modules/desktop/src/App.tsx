@@ -428,7 +428,8 @@ export default function App() {
         .me()
         .then((result) => {
           if (!active) return;
-          if (result.user.kind !== 'employee' || !result.user.enabled) {
+          const isInternalUser = result.user.kind === 'employee' || result.user.kind === 'administrator';
+          if (!isInternalUser || !result.user.enabled) {
             api.setToken(null);
             void persistToken(null);
             setAuthRequired(true);
@@ -498,7 +499,8 @@ export default function App() {
     setBusy(true);
     try {
       const result = await api.login(login.trim(), password);
-      if (result.user.kind !== 'employee' || !result.user.enabled) {
+      const isInternalUser = result.user.kind === 'employee' || result.user.kind === 'administrator';
+      if (!isInternalUser || !result.user.enabled) {
         api.setToken(result.accessToken);
         try {
           await api.logout();

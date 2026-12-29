@@ -60,7 +60,10 @@
     "nsis": {
       "oneClick": false,
       "allowToChangeInstallationDirectory": true,
-      "createDesktopShortcut": true
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "uninstallDisplayName": "DA — Производство",
+      "artifactName": "DA-Setup-${version}.exe"
     }
   },
   "overrides": {

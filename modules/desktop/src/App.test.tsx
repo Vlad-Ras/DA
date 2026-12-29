@@ -28,6 +28,9 @@ const fullPermissions = [
   'files.read',
   'files.upload',
   'files.manage',
+  'orders.documents.read',
+  'orders.documents.manage',
+  'orders.documents.approve',
   'intake.read',
   'intake.manage',
   'audit.read'
@@ -479,5 +482,68 @@ describe('DA Desktop — Модуль C', () => {
     expect(list[1].readiness).toEqual(['approvals']);
     expect(list[1].dependsOnPositions).toEqual([0]);
     expect(list[1].approvalMode).toBe('client');
+  });
+
+  it('разрешает вход администратора и согласует закреплённый материал с If-Match ревизией', async () => {
+    const docLink = {
+      id: '00000000-0000-4000-8000-000000000501',
+      fileId: '00000000-0000-4000-8000-000000000502',
+      versionId: '00000000-0000-4000-8000-000000000503',
+      category: 'final',
+      required: true,
+      audiences: ['internal', 'client'],
+      approvalMode: 'employee',
+      state: 'active',
+      name: 'maket.pdf',
+      size: 65536,
+      sha256: 'a'.repeat(64),
+      revision: 2
+    };
+    const captured: { ifMatch: string | null; body: Record<string, unknown> | null } = { ifMatch: null, body: null };
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method || 'GET';
+        if (url.endsWith('/api/v1/auth/login')) {
+          return new Response(
+            JSON.stringify({
+              accessToken: 'admin-token',
+              expiresAt: '2026-12-26T00:00:00.000Z',
+              user: { ...user, kind: 'administrator' },
+              permissions: fullPermissions
+            }),
+            { status: 200 }
+          );
+        }
+        if (url.includes('/api/v1/orders?')) {
+          return new Response(JSON.stringify({ data: [order], totalItems: 1, page: 1, pageSize: 20 }), { status: 200 });
+        }
+        if (url.endsWith(`/api/v1/orders/${order.id}`) && method === 'GET') {
+          return new Response(JSON.stringify(order), { status: 200, headers: { ETag: '"etag-1"' } });
+        }
+        if (url.includes(`/api/v1/orders/${order.id}/documents?`)) {
+          return new Response(JSON.stringify({ data: [docLink], totalItems: 1, page: 1, pageSize: 100 }), { status: 200 });
+        }
+        if (url.endsWith(`/api/v1/orders/${order.id}/documents/${docLink.id}/approvals`) && method === 'GET') {
+          return new Response(JSON.stringify({ satisfied: false, data: [] }), { status: 200 });
+        }
+        if (url.endsWith(`/api/v1/orders/${order.id}/documents/${docLink.id}/approvals`) && method === 'POST') {
+          captured.ifMatch = new Headers(init?.headers).get('If-Match');
+          captured.body = JSON.parse(String(init?.body || '{}'));
+          return new Response(JSON.stringify({ ...docLink, revision: 3 }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ data: [], totalItems: 0, page: 1, pageSize: 100 }), { status: 200 });
+      })
+    );
+    render(<App />);
+    submitLogin();
+    fireEvent.click(await screen.findByText('Баннер 3x2 м'));
+    fireEvent.click(await screen.findByRole('tab', { name: /Материалы/i }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Одобрить' }));
+    await waitFor(() => expect(captured.body).toBeTruthy());
+    expect(captured.ifMatch).toBe(`"${docLink.id}:${docLink.revision}"`);
+    expect(captured.body?.decision).toBe('approved');
+    expect(captured.body?.versionId).toBe(docLink.versionId);
   });
 });

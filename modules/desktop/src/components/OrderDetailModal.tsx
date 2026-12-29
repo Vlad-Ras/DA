@@ -27,6 +27,10 @@ import { ApiClient, ApiError } from '../api/client';
 import type {
   ApiFile,
   CommentItem,
+  DocumentApprovalMode,
+  DocumentApprovals,
+  DocumentCategory,
+  DocumentLink,
   FileVersion,
   HistoryItem,
   LocalOpenedFile,
@@ -117,6 +121,13 @@ export default function OrderDetailModal({
   const [participantsError, setParticipantsError] = useState<string | null>(null);
   const [files, setFiles] = useState<ApiFile[]>([]);
   const [filesError, setFilesError] = useState<string | null>(null);
+  const [documents, setDocuments] = useState<DocumentLink[]>([]);
+  const [documentsError, setDocumentsError] = useState<string | null>(null);
+  const [approvalsMap, setApprovalsMap] = useState<Record<string, DocumentApprovals>>({});
+  const [approvalReasons, setApprovalReasons] = useState<Record<string, string>>({});
+  const [pinCategory, setPinCategory] = useState<DocumentCategory>('working');
+  const [pinApprovalMode, setPinApprovalMode] = useState<DocumentApprovalMode>('employee');
+  const [pinStageId, setPinStageId] = useState('');
   const [versionsFile, setVersionsFile] = useState<ApiFile | null>(null);
   const [versions, setVersions] = useState<FileVersion[]>([]);
   const [versionsEtag, setVersionsEtag] = useState<string | null>(null);
@@ -160,16 +171,18 @@ export default function OrderDetailModal({
       setHistoryError(null);
       setParticipantsError(null);
       setFilesError(null);
+      setDocumentsError(null);
       try {
         const fresh = await api.getOrder(orderId);
         onOrderUpdated(fresh.data, fresh.etag);
         syncForm(fresh.data);
-        const [stRes, cRes, hRes, pRes, fRes] = await Promise.allSettled([
+        const [stRes, cRes, hRes, pRes, fRes, dRes] = await Promise.allSettled([
           api.listOrderStages(orderId),
           api.listOrderComments(orderId),
           api.listOrderHistory(orderId),
           api.listOrderParticipants(orderId),
-          api.listFiles({ orderId, deleted: false })
+          api.listFiles({ orderId, deleted: false }),
+          api.listOrderDocuments(orderId)
         ]);
         if (stRes.status === 'fulfilled') {
           setStages([...stRes.value.data.data].sort((a, b) => a.position - b.position));
@@ -203,6 +216,24 @@ export default function OrderDetailModal({
         } else {
           setFiles([]);
           setFilesError(fRes.reason instanceof Error ? fRes.reason.message : 'Не удалось загрузить материалы.');
+        }
+        if (dRes.status === 'fulfilled') {
+          const docs = dRes.value.data;
+          setDocuments(docs);
+          const nextApprovals: Record<string, DocumentApprovals> = {};
+          await Promise.all(
+            docs
+              .filter((d) => d.state === 'active' && d.approvalMode !== 'none')
+              .map(async (d) => {
+                try {
+                  nextApprovals[d.id] = await api.listDocumentApprovals(orderId, d.id);
+                } catch {}
+              })
+          );
+          setApprovalsMap(nextApprovals);
+        } else {
+          setDocuments([]);
+          setDocumentsError(dRes.reason instanceof Error ? dRes.reason.message : 'Не удалось загрузить согласования материалов.');
         }
       } catch (error) {
         onError(error);
@@ -446,6 +477,60 @@ export default function OrderDetailModal({
       await api.restoreFileVersion(fileId, versionId, versionsEtag);
       await loadOrderData(order.id);
       if (versionsFile) await openVersions(versionsFile);
+    } catch (error) {
+      handleMutationError(error);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handlePinFileAsDocument(file: ApiFile) {
+    if (!order) return;
+    setBusy(true);
+    try {
+      const audiences: Array<'internal' | 'client'> =
+        file.currentVersion.visibility === 'external' ? ['internal', 'client'] : ['internal'];
+      const res = await api.createOrderDocument(order.id, {
+        fileId: file.id,
+        versionId: file.currentVersion.id,
+        stageId: pinStageId || null,
+        category: pinCategory,
+        required: true,
+        audiences,
+        approvalMode: pinApprovalMode
+      });
+      if (res.data.state === 'pending') {
+        try {
+          await api.reconcileOrderDocument(order.id, res.data.id);
+        } catch {}
+      }
+      await loadOrderData(order.id);
+      onOrderUpdated(order, etag, `Материал «${file.currentVersion.name}» закреплён за заказом.`);
+    } catch (error) {
+      handleMutationError(error);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleDocumentDecision(doc: DocumentLink, decision: 'approved' | 'rejected') {
+    if (!order) return;
+    const reason = (approvalReasons[doc.id] || '').trim() || null;
+    if (decision === 'rejected' && !reason) {
+      onError(new Error('Укажите причину отклонения материала.'));
+      return;
+    }
+    setBusy(true);
+    try {
+      await api.approveDocumentVersion(
+        order.id,
+        doc.id,
+        { versionId: doc.versionId, decision, reason },
+        `"${doc.id}:${doc.revision}"`
+      );
+      setApprovalReasons((prev) => ({ ...prev, [doc.id]: '' }));
+      await loadOrderData(order.id);
+      onOrderUpdated(order, etag, decision === 'approved' ? 'Материал согласован.' : 'Материал отклонён.');
     } catch (error) {
       handleMutationError(error);
     } finally {
@@ -1039,6 +1124,16 @@ export default function OrderDetailModal({
                             Новая версия
                           </button>
                         )}
+                        {hasPerm('orders.documents.manage') && !order.archived && (
+                          <button
+                            type="button"
+                            className="btn secondary"
+                            disabled={busy}
+                            onClick={() => void handlePinFileAsDocument(file)}
+                          >
+                            На согласование
+                          </button>
+                        )}
                         <button type="button" className="btn secondary" onClick={() => void openVersions(file)}>
                           Версии
                         </button>
@@ -1062,6 +1157,123 @@ export default function OrderDetailModal({
                 <FileText size={24} strokeWidth={1.75} />
                 <b>Материалов пока нет</b>
                 <span>Загрузите макет или привяжите входящий файл к заказу.</span>
+              </div>
+            )}
+
+            {hasPerm('orders.documents.read') && (
+              <div className="versions-box">
+                <div className="versions-head">
+                  <b>Согласование материалов ({documents.length})</b>
+                  {hasPerm('orders.documents.manage') && !order.archived && (
+                    <div className="wf-stage-meta">
+                      <select
+                        aria-label="Категория закрепления"
+                        value={pinCategory}
+                        onChange={(e) => setPinCategory(e.target.value as DocumentCategory)}
+                      >
+                        <option value="initial">Исходник</option>
+                        <option value="working">Рабочий макет</option>
+                        <option value="final">Финальный макет</option>
+                      </select>
+                      <select
+                        aria-label="Режим согласования материала"
+                        value={pinApprovalMode}
+                        onChange={(e) => setPinApprovalMode(e.target.value as DocumentApprovalMode)}
+                      >
+                        <option value="employee">Согласует сотрудник</option>
+                        <option value="both">Сотрудник и клиент</option>
+                        <option value="client">Клиент</option>
+                        <option value="none">Без согласования</option>
+                      </select>
+                      {stages.length > 0 && (
+                        <select
+                          aria-label="Этап для материала"
+                          value={pinStageId}
+                          onChange={(e) => setPinStageId(e.target.value)}
+                        >
+                          <option value="">Весь заказ</option>
+                          {stages.map((s) => (
+                            <option key={s.id} value={s.id}>
+                              {s.name}
+                            </option>
+                          ))}
+                        </select>
+                      )}
+                    </div>
+                  )}
+                </div>
+                {documentsError ? (
+                  <div className="conflict-banner" role="alert">
+                    <span>{documentsError}</span>
+                    <button type="button" className="btn secondary" onClick={() => void loadOrderData(order.id)}>
+                      Повторить
+                    </button>
+                  </div>
+                ) : documents.length ? (
+                  <div className="data-list compact-list">
+                    {documents.map((doc) => {
+                      const appr = approvalsMap[doc.id];
+                      const canApproveDoc =
+                        hasPerm('orders.documents.approve') &&
+                        !order.archived &&
+                        doc.state === 'active' &&
+                        (doc.approvalMode === 'employee' || doc.approvalMode === 'both');
+                      return (
+                        <div className="file-card" key={doc.id}>
+                          <div className="file-card-main">
+                            <FileText size={18} strokeWidth={1.75} />
+                            <div>
+                              <b>{doc.name || `Материал ${doc.id.slice(0, 8)}`}</b>
+                              <small>
+                                Ревизия {doc.revision} ·{' '}
+                                {doc.state === 'active'
+                                  ? appr?.satisfied
+                                    ? 'Согласовано'
+                                    : doc.approvalMode === 'none'
+                                      ? 'Закреплён'
+                                      : 'Ожидает согласования'
+                                  : doc.state}
+                                {doc.size ? ` · ${formatBytes(doc.size)}` : ''}
+                              </small>
+                            </div>
+                          </div>
+                          {canApproveDoc && (
+                            <div className="file-card-actions">
+                              <input
+                                aria-label={`Комментарий согласования ${doc.id}`}
+                                placeholder="Комментарий или причина"
+                                value={approvalReasons[doc.id] || ''}
+                                onChange={(e) => setApprovalReasons((prev) => ({ ...prev, [doc.id]: e.target.value }))}
+                                disabled={busy}
+                              />
+                              <button
+                                type="button"
+                                className="btn primary"
+                                disabled={busy}
+                                onClick={() => void handleDocumentDecision(doc, 'approved')}
+                              >
+                                <Check size={16} strokeWidth={1.75} />
+                                Одобрить
+                              </button>
+                              <button
+                                type="button"
+                                className="btn danger-outline"
+                                disabled={busy}
+                                onClick={() => void handleDocumentDecision(doc, 'rejected')}
+                              >
+                                Отклонить
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <div className="muted-note">
+                    Нажмите «На согласование» рядом с файлом выше, чтобы закрепить версию макета за заказом.
+                  </div>
+                )}
               </div>
             )}
 
