@@ -11,13 +11,14 @@ from files.files_api import router as files_router
 from files.uploads import router as uploads_router
 from files.config import settings
 from files.db import engine
+from files.d_auth import d_auth_middleware
 
 app = FastAPI(
     title="DA Files (module B)",
     version="0.5.0",
 )
 
-
+app.middleware("http")(d_auth_middleware)
 @app.middleware("http")
 async def request_id_middleware(request: Request, call_next):
     incoming = request.headers.get("X-Correlation-Id") or request.headers.get("X-Request-Id")
