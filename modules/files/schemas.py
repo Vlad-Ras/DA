@@ -60,6 +60,43 @@ class UploadOffsetConflict(BaseModel):
     requestId: UUID
     offset: int = Field(ge=0, le=5_000_000_000)
 
+# Version (соответствует схеме Version из контракта)
+class Version(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: UUID
+    fileId: UUID
+    number: int = Field(ge=1)
+    name: str
+    mediaType: str | None = None
+    size: int = Field(ge=5000, le=5_000_000_000)
+    sha256: str
+    authorId: UUID | None = None
+    createdAt: datetime
+    source: Literal["local", "email", "messenger", "usb", "shared_folder"]
+    visibility: Literal["internal", "external"]
+
+
+# File (соответствует схеме File из контракта)
+class File(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: UUID
+    orderId: UUID | None = None
+    deleted: bool
+    currentVersion: Version
+
+
+# FilePage — страница списка файлов
+class FilePage(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    data: list[File]
+    totalItems: int = Field(ge=0)
+    page: int = Field(ge=1)
+    pageSize: int = Field(ge=1, le=100)
+
+
 class VersionPage(BaseModel):
     model_config = ConfigDict(extra="forbid")
     data: list[Version]

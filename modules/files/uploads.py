@@ -16,6 +16,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from files import storage
+from files.audit import record_audit
 from files.auth import current_user_id, current_user_kind
 from files.config import settings
 from files.db import get_session
@@ -122,6 +123,12 @@ def create_upload(
         target_file_id=target_file_id,
         temp_key=temp_key,
         expires_at=expires_at,
+    )
+    db.add(session_row)
+    record_audit(
+        db, event_type="upload.create", object_type="upload",
+        object_id=session_id, action="create",
+        actor_id=user_id, correlation_id=getattr(request.state, "request_id", None),
     )
     db.add(session_row)
     try:
