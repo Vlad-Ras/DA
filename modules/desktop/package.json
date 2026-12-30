@@ -10,7 +10,7 @@
     "build": "npm run typecheck && npm run build:electron && vite build && electron-builder",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "dist:win": "npm run build"
+    "dist:win": "npm run build:app && electron-builder --win nsis --x64"
   },
   "dependencies": {
     "@fontsource/exo-2": "^5.2.6",

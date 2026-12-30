@@ -11,6 +11,7 @@ interface DownloadFileRequest {
   fileId: string;
   versionNumber: number;
   fileName: string;
+  expectedSize?: number;
   expectedSha256?: string;
 }
 

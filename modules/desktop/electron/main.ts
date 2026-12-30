@@ -1,14 +1,10 @@
 import { app, BrowserWindow, dialog, ipcMain, Menu, safeStorage, session, shell, type IpcMainInvokeEvent } from 'electron';
-import { createHash } from 'node:crypto';
 import {
-  createReadStream,
-  createWriteStream,
   existsSync,
   lstatSync,
   mkdirSync,
   readFileSync,
   realpathSync,
-  renameSync,
   rmSync,
   statSync,
   unlinkSync,
@@ -16,12 +12,17 @@ import {
 } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { basename, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { Readable, Transform } from 'node:stream';
-import { pipeline } from 'node:stream/promises';
+import {
+  DEFAULT_DOWNLOAD_IDLE_TIMEOUT_MS,
+  DEFAULT_DOWNLOAD_MAX_RETRIES,
+  DEFAULT_MAX_DOWNLOAD_BYTES,
+  downloadFileWithVerify,
+  hashFileStream
+} from './download';
 
-const MAX_DOWNLOAD_BYTES = 5 * 1024 * 1024 * 1024;
-const DOWNLOAD_IDLE_TIMEOUT_MS = 60000;
-const DOWNLOAD_MAX_RETRIES = 3;
+const MAX_DOWNLOAD_BYTES = DEFAULT_MAX_DOWNLOAD_BYTES;
+const DOWNLOAD_IDLE_TIMEOUT_MS = DEFAULT_DOWNLOAD_IDLE_TIMEOUT_MS;
+const DOWNLOAD_MAX_RETRIES = DEFAULT_DOWNLOAD_MAX_RETRIES;
 const ALLOWED_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD']);
 const ALLOWED_API_PREFIXES = [
   '/api/v1/auth',
@@ -179,16 +180,6 @@ function sanitizeName(name: string): string {
 
 function sessionFilePath(): string {
   return resolve(join(app.getPath('userData'), 'session.bin'));
-}
-
-function hashFileStream(filePath: string): Promise<string> {
-  return new Promise((res, rej) => {
-    const hash = createHash('sha256');
-    const stream = createReadStream(filePath);
-    stream.on('data', (chunk) => hash.update(chunk));
-    stream.on('end', () => res(hash.digest('hex')));
-    stream.on('error', rej);
-  });
 }
 
 function isAllowedNavigation(targetUrl: string): boolean {
@@ -446,6 +437,7 @@ ipcMain.handle(
       fileId: string;
       versionNumber: number;
       fileName: string;
+      expectedSize?: number;
       expectedSha256?: string;
     }
   ) => {
@@ -462,115 +454,20 @@ ipcMain.handle(
     mkdirSync(dir, { recursive: true });
     const target = resolve(join(dir, `v${req.versionNumber}_${sanitizeName(req.fileName)}`));
     if (!isInsideDir(dir, target)) throw new Error('Недопустимый путь сохранения файла.');
-    const tempTarget = `${target}.part`;
 
-    let resumed = false;
-    let lastError: unknown = null;
-
-    for (let attempt = 0; attempt <= DOWNLOAD_MAX_RETRIES; attempt += 1) {
-      const existingBytes = existsSync(tempTarget) ? statSync(tempTarget).size : 0;
-      const headers: Record<string, string> = { Accept: 'application/octet-stream' };
-      if (req.token) headers.Authorization = `Bearer ${req.token}`;
-      if (existingBytes > 0) headers.Range = `bytes=${existingBytes}-`;
-
-      const controller = new AbortController();
-      let idleTimer: ReturnType<typeof setTimeout> | null = null;
-      const resetIdle = () => {
-        if (idleTimer) clearTimeout(idleTimer);
-        idleTimer = setTimeout(() => controller.abort(), DOWNLOAD_IDLE_TIMEOUT_MS);
-      };
-      resetIdle();
-
-      try {
-        const response = await fetch(safeUrl, {
-          headers,
-          redirect: 'error',
-          signal: controller.signal
-        });
-
-        if (response.status === 416 && existingBytes > 0) {
-          if (idleTimer) clearTimeout(idleTimer);
-          resumed = true;
-          lastError = null;
-          break;
-        }
-        if (!response.ok || !response.body) {
-          throw new Error(`Не удалось скачать файл: HTTP ${response.status}`);
-        }
-
-        const contentRange = response.headers.get('content-range') || '';
-        const isPartial =
-          response.status === 206 && existingBytes > 0 && contentRange.startsWith(`bytes ${existingBytes}-`);
-        if (isPartial) resumed = true;
-        let downloadedBytes = isPartial ? existingBytes : 0;
-
-        const limiter = new Transform({
-          transform(chunk, _encoding, callback) {
-            resetIdle();
-            downloadedBytes += chunk.length;
-            if (downloadedBytes > MAX_DOWNLOAD_BYTES) {
-              callback(new Error('Превышен максимальный допустимый размер скачиваемого файла (5 ГБ).'));
-              return;
-            }
-            callback(null, chunk);
-          }
-        });
-
-        const nodeStream = Readable.fromWeb(response.body as unknown as import('node:stream/web').ReadableStream);
-        const outStream = createWriteStream(tempTarget, { flags: isPartial ? 'a' : 'w', mode: 0o600 });
-        await pipeline(nodeStream, limiter, outStream);
-        lastError = null;
-        break;
-      } catch (error) {
-        lastError = error;
-        const msg = error instanceof Error ? error.message : '';
-        if (msg.includes('5 ГБ') || msg.includes('HTTP 401') || msg.includes('HTTP 403') || msg.includes('HTTP 404')) {
-          if (msg.includes('5 ГБ') && existsSync(tempTarget)) {
-            try {
-              unlinkSync(tempTarget);
-            } catch {}
-          }
-          throw error;
-        }
-        if (attempt === DOWNLOAD_MAX_RETRIES) {
-          throw new Error(
-            'Загрузка прервана из-за обрыва сети. Скачанная часть сохранена — нажмите «Скачать» снова для продолжения.'
-          );
-        }
-      } finally {
-        if (idleTimer) clearTimeout(idleTimer);
-      }
-    }
-
-    if (lastError) throw lastError;
-
-    if (req.expectedSha256) {
-      const actualSha256 = await hashFileStream(tempTarget);
-      if (actualSha256 !== req.expectedSha256.toLowerCase()) {
-        if (existsSync(tempTarget)) {
-          try {
-            unlinkSync(tempTarget);
-          } catch {}
-        }
-        throw new Error('Контрольная сумма SHA-256 скачанного файла не совпадает. Файл повреждён.');
-      }
-    }
-
-    try {
-      renameSync(tempTarget, target);
-    } catch (renameErr) {
-      const code = (renameErr as NodeJS.ErrnoException)?.code;
-      if (code === 'EBUSY' || code === 'EPERM' || code === 'EACCES') {
-        throw new Error('Файл открыт в другой программе. Закройте его в редакторе и повторите скачивание.');
-      }
-      throw renameErr;
-    }
-
-    const realTarget = realpathSync(target);
-    const stats = statSync(realTarget);
-    allowedReadPaths.add(realTarget);
-    allowedOpenPaths.add(realTarget);
-    return { path: realTarget, size: stats.size, resumed };
+    const result = await downloadFileWithVerify({
+      url: safeUrl,
+      token: req.token,
+      target,
+      expectedSize: req.expectedSize,
+      expectedSha256: req.expectedSha256,
+      maxDownloadBytes: MAX_DOWNLOAD_BYTES,
+      idleTimeoutMs: DOWNLOAD_IDLE_TIMEOUT_MS,
+      maxRetries: DOWNLOAD_MAX_RETRIES
+    });
+    allowedReadPaths.add(result.path);
+    allowedOpenPaths.add(result.path);
+    return result;
   }
 );
 

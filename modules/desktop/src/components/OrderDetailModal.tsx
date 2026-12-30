@@ -76,6 +76,7 @@ interface OrderDetailModalProps {
   etag: string | null;
   workflows: Workflow[];
   permissions: string[];
+  currentUserId?: string | null;
   openedFiles: Record<string, LocalOpenedFile>;
   onClose: () => void;
   onOrderUpdated: (order: Order, etag: string | null, notice?: string) => void;
@@ -93,6 +94,7 @@ export default function OrderDetailModal({
   etag,
   workflows,
   permissions,
+  currentUserId = null,
   openedFiles,
   onClose,
   onOrderUpdated,
@@ -103,6 +105,7 @@ export default function OrderDetailModal({
   onError
 }: OrderDetailModalProps) {
   const modalRef = useRef<HTMLElement | null>(null);
+  const loadSeqRef = useRef(0);
   const [tab, setTab] = useState<TabId>('overview');
   const [busy, setBusy] = useState(false);
   const [conflict, setConflict] = useState(false);
@@ -148,13 +151,15 @@ export default function OrderDetailModal({
 
   const [confirmArchive, setConfirmArchive] = useState(false);
   const [deleteFileTarget, setDeleteFileTarget] = useState<ApiFile | null>(null);
+  const [orderActionDialog, setOrderActionDialog] = useState<'cancel' | 'reopen' | null>(null);
+  const [orderActionReason, setOrderActionReason] = useState('');
 
-  useFocusTrap(open && !confirmArchive && !deleteFileTarget, modalRef);
+  useFocusTrap(open && !confirmArchive && !deleteFileTarget && !orderActionDialog, modalRef);
 
   const hasPerm = (code: string) => permissions.includes(code);
 
   const syncForm = useCallback((o: Order) => {
-    setEditTitle(o.title);
+    setEditTitle(o.title || '');
     setEditSource(o.source || '');
     const dateVal = o.deadlineDate || (o.deadline ? o.deadline.slice(0, 10) : '');
     setEditDeadline(dateVal);
@@ -163,7 +168,8 @@ export default function OrderDetailModal({
   }, []);
 
   const loadOrderData = useCallback(
-    async (orderId: string) => {
+    async (orderId: string, notice?: string) => {
+      const seq = ++loadSeqRef.current;
       setBusy(true);
       setConflict(false);
       setStagesError(null);
@@ -174,7 +180,8 @@ export default function OrderDetailModal({
       setDocumentsError(null);
       try {
         const fresh = await api.getOrder(orderId);
-        onOrderUpdated(fresh.data, fresh.etag);
+        if (seq !== loadSeqRef.current) return;
+        onOrderUpdated(fresh.data, fresh.etag, notice);
         syncForm(fresh.data);
         const [stRes, cRes, hRes, pRes, fRes, dRes] = await Promise.allSettled([
           api.listOrderStages(orderId),
@@ -184,6 +191,7 @@ export default function OrderDetailModal({
           api.listFiles({ orderId, deleted: false }),
           api.listOrderDocuments(orderId)
         ]);
+        if (seq !== loadSeqRef.current) return;
         if (stRes.status === 'fulfilled') {
           setStages([...stRes.value.data.data].sort((a, b) => a.position - b.position));
           setStagesEtag(stRes.value.etag);
@@ -230,15 +238,20 @@ export default function OrderDetailModal({
                 } catch {}
               })
           );
+          if (seq !== loadSeqRef.current) return;
           setApprovalsMap(nextApprovals);
         } else {
           setDocuments([]);
           setDocumentsError(dRes.reason instanceof Error ? dRes.reason.message : 'Не удалось загрузить согласования материалов.');
         }
       } catch (error) {
-        onError(error);
+        if (seq === loadSeqRef.current) {
+          onError(error);
+        }
       } finally {
-        setBusy(false);
+        if (seq === loadSeqRef.current) {
+          setBusy(false);
+        }
       }
     },
     [api, onError, onOrderUpdated, syncForm]
@@ -284,7 +297,9 @@ export default function OrderDetailModal({
         etag
       );
       setConflict(false);
+      loadSeqRef.current += 1;
       onOrderUpdated(res.data, res.etag, `Заказ ${res.data.number} сохранён.`);
+      syncForm(res.data);
     } catch (error) {
       handleMutationError(error);
     } finally {
@@ -299,6 +314,7 @@ export default function OrderDetailModal({
       const res = await api.archiveOrder(order.id, etag);
       setConfirmArchive(false);
       setConflict(false);
+      loadSeqRef.current += 1;
       onOrderUpdated(res.data, res.etag, `Заказ ${res.data.number} перенесён в архив.`);
     } catch (error) {
       handleMutationError(error);
@@ -307,12 +323,16 @@ export default function OrderDetailModal({
     }
   }
 
-  async function handleOrderTransition(action: OrderTransitionAction) {
+  async function handleOrderTransition(action: OrderTransitionAction, reason?: string) {
     if (!order || !etag) return;
     setBusy(true);
     try {
-      const res = await api.transitionOrder(order.id, { action }, etag);
+      const payload = reason?.trim() ? { action, reason: reason.trim() } : { action };
+      const res = await api.transitionOrder(order.id, payload, etag);
       setConflict(false);
+      setOrderActionDialog(null);
+      setOrderActionReason('');
+      loadSeqRef.current += 1;
       onOrderUpdated(res.data, res.etag, `Состояние заказа ${res.data.number}: ${orderStateLabel(res.data.state)}.`);
       await loadOrderData(order.id);
     } catch (error) {
@@ -328,8 +348,35 @@ export default function OrderDetailModal({
     try {
       await api.transitionStage(order.id, stageId, { action }, etag);
       setConflict(false);
-      await loadOrderData(order.id);
-      onOrderUpdated(order, etag, `Состояние этапа обновлено.`);
+      await loadOrderData(order.id, 'Состояние этапа обновлено.');
+    } catch (error) {
+      handleMutationError(error);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleAssignStageToSelf(stageId: string) {
+    if (!order || !etag || !currentUserId) return;
+    setBusy(true);
+    try {
+      await api.assignStage(order.id, stageId, currentUserId, etag);
+      setConflict(false);
+      await loadOrderData(order.id, 'Ответственный на этап назначен.');
+    } catch (error) {
+      handleMutationError(error);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleAcceptStage(stageId: string) {
+    if (!order || !etag) return;
+    setBusy(true);
+    try {
+      await api.stageAssignmentAction(order.id, stageId, 'accept', etag);
+      setConflict(false);
+      await loadOrderData(order.id, 'Этап принят в работу.');
     } catch (error) {
       handleMutationError(error);
     } finally {
@@ -341,20 +388,14 @@ export default function OrderDetailModal({
     if (!order || !etag || !selectedWorkflowId) return;
     setBusy(true);
     try {
-      let versionsRes = await api.listWorkflowVersions(selectedWorkflowId);
-      let latestVersion = versionsRes.data[0];
-      if (!latestVersion && hasPerm('workflows.write')) {
-        const wfMeta = await api.getWorkflow(selectedWorkflowId);
-        if (wfMeta.etag) {
-          const pub = await api.publishWorkflow(selectedWorkflowId, wfMeta.etag);
-          latestVersion = pub.data;
-        }
-      }
+      const versionsRes = await api.listWorkflowVersions(selectedWorkflowId);
+      const latestVersion = [...versionsRes.data].sort((a, b) => b.version - a.version)[0];
       if (!latestVersion) {
         throw new Error('У выбранного шаблона нет опубликованной версии. Опубликуйте версию в «Настройка этапов».');
       }
       const applied = await api.applyWorkflowVersion(order.id, selectedWorkflowId, latestVersion.id, etag);
       setConflict(false);
+      loadSeqRef.current += 1;
       onOrderUpdated(applied.data, applied.etag, 'Шаблон этапов назначен заказу.');
       await loadOrderData(order.id);
     } catch (error) {
@@ -408,7 +449,7 @@ export default function OrderDetailModal({
       setStagesEtag(res.etag);
       setEditingStages(false);
       setConflict(false);
-      onOrderUpdated(order, etag, 'Этапы заказа обновлены.');
+      await loadOrderData(order.id, 'Этапы заказа обновлены.');
     } catch (error) {
       handleMutationError(error);
     } finally {
@@ -499,13 +540,27 @@ export default function OrderDetailModal({
         audiences,
         approvalMode: pinApprovalMode
       });
-      if (res.data.state === 'pending') {
+      let confirmedLink = res.data;
+      if (confirmedLink.state === 'pending') {
         try {
-          await api.reconcileOrderDocument(order.id, res.data.id);
-        } catch {}
+          const reconciled = await api.reconcileOrderDocument(order.id, confirmedLink.id);
+          confirmedLink = reconciled.data;
+        } catch (reconcileError) {
+          await loadOrderData(order.id);
+          handleMutationError(reconcileError);
+          return;
+        }
       }
-      await loadOrderData(order.id);
-      onOrderUpdated(order, etag, `Материал «${file.currentVersion.name}» закреплён за заказом.`);
+      if (confirmedLink.state !== 'active') {
+        await loadOrderData(order.id);
+        onError(
+          new Error(
+            `Сервер не подтвердил привязку материала «${file.currentVersion.name}» (состояние: ${confirmedLink.state}).`
+          )
+        );
+        return;
+      }
+      await loadOrderData(order.id, `Материал «${file.currentVersion.name}» закреплён за заказом.`);
     } catch (error) {
       handleMutationError(error);
     } finally {
@@ -529,8 +584,7 @@ export default function OrderDetailModal({
         `"${doc.id}:${doc.revision}"`
       );
       setApprovalReasons((prev) => ({ ...prev, [doc.id]: '' }));
-      await loadOrderData(order.id);
-      onOrderUpdated(order, etag, decision === 'approved' ? 'Материал согласован.' : 'Материал отклонён.');
+      await loadOrderData(order.id, decision === 'approved' ? 'Материал согласован.' : 'Материал отклонён.');
     } catch (error) {
       handleMutationError(error);
     } finally {
@@ -664,14 +718,30 @@ export default function OrderDetailModal({
                         <Check size={16} strokeWidth={1.75} />
                         Выдать клиенту
                       </button>
-                      <button type="button" className="btn secondary" disabled={busy} onClick={() => void handleOrderTransition('reopen')}>
+                      <button
+                        type="button"
+                        className="btn secondary"
+                        disabled={busy}
+                        onClick={() => {
+                          setOrderActionReason('');
+                          setOrderActionDialog('reopen');
+                        }}
+                      >
                         <RotateCcw size={16} strokeWidth={1.75} />
                         Вернуть в работу
                       </button>
                     </>
                   )}
                   {(order.state === 'draft' || order.state === 'active' || order.state === 'paused') && (
-                    <button type="button" className="btn danger-outline" disabled={busy} onClick={() => void handleOrderTransition('cancel')}>
+                    <button
+                      type="button"
+                      className="btn danger-outline"
+                      disabled={busy}
+                      onClick={() => {
+                        setOrderActionReason('');
+                        setOrderActionDialog('cancel');
+                      }}
+                    >
                       Отменить заказ
                     </button>
                   )}
@@ -718,9 +788,40 @@ export default function OrderDetailModal({
                               </small>
                             </span>
                           </div>
-                          {canExecuteStages && (
+                          {(canExecuteStages || (hasPerm('orders.stages.assign') && !order.archived && order.state === 'active')) && (
                             <div className="stage-card-actions">
-                              {st.state === 'ready' && (
+                              {hasPerm('orders.stages.assign') &&
+                                !order.archived &&
+                                order.state === 'active' &&
+                                currentUserId &&
+                                st.assigneeId !== currentUserId &&
+                                !isCompleted &&
+                                !isSkipped && (
+                                  <button
+                                    type="button"
+                                    className="btn secondary"
+                                    disabled={busy}
+                                    onClick={() => void handleAssignStageToSelf(st.id)}
+                                  >
+                                    Назначить на себя
+                                  </button>
+                                )}
+                              {canExecuteStages &&
+                                currentUserId &&
+                                st.assigneeId === currentUserId &&
+                                !st.accepted &&
+                                !isCompleted &&
+                                !isSkipped && (
+                                  <button
+                                    type="button"
+                                    className="btn secondary"
+                                    disabled={busy}
+                                    onClick={() => void handleAcceptStage(st.id)}
+                                  >
+                                    Принять этап
+                                  </button>
+                                )}
+                              {canExecuteStages && st.state === 'ready' && (
                                 <button
                                   type="button"
                                   className="btn primary"
@@ -731,7 +832,7 @@ export default function OrderDetailModal({
                                   Начать
                                 </button>
                               )}
-                              {st.state === 'ready' && st.required === false && (
+                              {canExecuteStages && st.state === 'ready' && st.required === false && (
                                 <button
                                   type="button"
                                   className="btn secondary"
@@ -742,7 +843,7 @@ export default function OrderDetailModal({
                                   Пропустить
                                 </button>
                               )}
-                              {st.state === 'in_progress' && (
+                              {canExecuteStages && st.state === 'in_progress' && (
                                 <button
                                   type="button"
                                   className="btn primary"
@@ -753,7 +854,7 @@ export default function OrderDetailModal({
                                   Завершить
                                 </button>
                               )}
-                              {st.state === 'completed' && (
+                              {canExecuteStages && st.state === 'completed' && (
                                 <button
                                   type="button"
                                   className="btn secondary"
@@ -1523,6 +1624,73 @@ export default function OrderDetailModal({
         onConfirm={() => void handleDeleteFile()}
         onCancel={() => setDeleteFileTarget(null)}
       />
+
+      {orderActionDialog && (
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="order-action-dialog-title"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget && !busy) setOrderActionDialog(null);
+          }}
+        >
+          <form
+            className="modal confirm-modal"
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (!orderActionReason.trim()) {
+                onError(new Error('Укажите причину действия.'));
+                return;
+              }
+              void handleOrderTransition(orderActionDialog, orderActionReason);
+            }}
+          >
+            <div className="modal-head">
+              <h2 id="order-action-dialog-title">
+                {orderActionDialog === 'cancel' ? 'Отменить заказ?' : 'Вернуть заказ в работу?'}
+              </h2>
+              <button
+                type="button"
+                className="icon-btn"
+                aria-label="Закрыть"
+                onClick={() => setOrderActionDialog(null)}
+                disabled={busy}
+              >
+                <X size={16} strokeWidth={1.75} />
+              </button>
+            </div>
+            <p className="confirm-text">
+              {orderActionDialog === 'cancel'
+                ? `Заказ ${order.number} будет переведён в состояние «Отменён». Укажите причину отмены.`
+                : `Заказ ${order.number} будет возвращён в работу на доработку. Укажите причину возврата.`}
+            </p>
+            <div className="field-col">
+              <label htmlFor="order-action-reason">Причина *</label>
+              <input
+                id="order-action-reason"
+                value={orderActionReason}
+                onChange={(e) => setOrderActionReason(e.target.value)}
+                placeholder="Укажите причину…"
+                disabled={busy}
+                required
+              />
+            </div>
+            <div className="modal-actions">
+              <button type="button" className="btn secondary" onClick={() => setOrderActionDialog(null)} disabled={busy}>
+                Отмена
+              </button>
+              <button
+                type="submit"
+                className={`btn ${orderActionDialog === 'cancel' ? 'danger' : 'primary'}`}
+                disabled={busy || !orderActionReason.trim()}
+              >
+                {orderActionDialog === 'cancel' ? 'Подтвердить отмену' : 'Вернуть в работу'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
     </div>
   );
 }
