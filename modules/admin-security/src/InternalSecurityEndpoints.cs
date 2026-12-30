@@ -51,9 +51,6 @@ public static class InternalSecurityEndpoints
 
         if (orderId.HasValue)
         {
-            if (user.Kind == "administrator")
-                return Results.Ok(new { allowed = true, userId = user.Id });
-
             var coreUrl = configuration["DA_CORE_URL"];
             var dToAToken = configuration["DA_D_TO_A_TOKEN"];
             if (string.IsNullOrWhiteSpace(coreUrl) || string.IsNullOrWhiteSpace(dToAToken))
@@ -87,11 +84,15 @@ public static class InternalSecurityEndpoints
                 return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
             }
 
+            var membershipKind = user.Kind == "administrator"
+                ? "employee"
+                : user.Kind;
+
             var isMember = membership is not null &&
                 membership.OrderId == orderId.Value &&
                 membership.UserId == user.Id &&
                 membership.Kinds is not null &&
-                membership.Kinds.Contains(user.Kind, StringComparer.Ordinal);
+                membership.Kinds.Contains(membershipKind, StringComparer.Ordinal);
 
             if (!isMember)
                 return Results.Ok(new { allowed = false, userId = user.Id });
