@@ -248,7 +248,7 @@ public static class UserEndpoints
         try
         {
             await using var current = db.CreateCommand("""
-                SELECT version, enabled, kind
+                SELECT version, enabled, kind, login
                 FROM da_admin.users
                 WHERE id = @id
                 FOR UPDATE;
@@ -267,6 +267,7 @@ public static class UserEndpoints
             var version = reader.GetInt64(0);
             var oldEnabled = reader.GetBoolean(1);
             var oldKind = reader.GetString(2);
+            var oldLogin = reader.GetString(3);
             await reader.CloseAsync();
 
             if (version != expectedVersion)
@@ -339,6 +340,17 @@ public static class UserEndpoints
 
             if (input.RoleIds is not null)
                 await SetRolesAsync(db, tx, id, input.RoleIds, ct);
+
+            if (!oldEnabled && newEnabled)
+            {
+                var loginKey = Convert.ToHexString(SHA256.HashData(
+                    Encoding.UTF8.GetBytes(oldLogin.Trim().ToUpperInvariant())));
+                await using var resetLockout = db.CreateCommand("""
+                    DELETE FROM da_admin.login_attempts WHERE login_key = @key;
+                    """, tx);
+                resetLockout.Parameters.AddWithValue("key", loginKey);
+                await resetLockout.ExecuteNonQueryAsync(ct);
+            }
 
             if (revokeSessions)
             {
