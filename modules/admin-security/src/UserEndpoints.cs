@@ -319,6 +319,10 @@ public static class UserEndpoints
                 SET login = COALESCE(@login, login),
                     display_name = COALESCE(@display, display_name),
                     password_hash = COALESCE(@password, password_hash),
+                    must_change_password = CASE
+                        WHEN @password IS NOT NULL THEN TRUE
+                        ELSE must_change_password
+                    END,
                     enabled = COALESCE(@enabled, enabled),
                     kind = COALESCE(@kind, kind),
                     version = version + 1,
