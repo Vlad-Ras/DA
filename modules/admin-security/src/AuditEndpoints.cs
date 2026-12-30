@@ -50,7 +50,7 @@ public static class AuditEndpoints
             """;
 
         await using var countCmd = db.CreateCommand(
-            $"SELECT COUNT(*) FROM admin_security.audit_events {filter};");
+            $"SELECT COUNT(*) FROM da_admin.audit_events {filter};");
 
         AddFilters(countCmd, actorId, objectId, action,
             objectType, result, from, to);
@@ -62,7 +62,7 @@ public static class AuditEndpoints
             SELECT audit_id, actor_id, created_at,
                    object_type, object_id, action,
                    result, event_id, service
-            FROM admin_security.audit_events
+            FROM da_admin.audit_events
             {filter}
             ORDER BY created_at DESC, audit_id DESC
             LIMIT @limit OFFSET @offset;
@@ -130,14 +130,14 @@ public static class AuditEndpoints
                 u.kind = 'administrator'
                 AND EXISTS (
                     SELECT 1
-                    FROM admin_security.user_roles ur
-                    JOIN admin_security.role_permissions rp
+                    FROM da_admin.user_roles ur
+                    JOIN da_admin.role_permissions rp
                         ON rp.role_id = ur.role_id
                     WHERE ur.user_id = u.id
                       AND rp.permission_code = 'audit.read'
                 )
-            FROM admin_security.sessions s
-            JOIN admin_security.users u ON u.id = s.user_id
+            FROM da_admin.sessions s
+            JOIN da_admin.users u ON u.id = s.user_id
             WHERE s.token_hash = @hash
               AND s.revoked_at IS NULL
               AND s.expires_at > NOW()
