@@ -114,7 +114,7 @@ public static class InternalSecurityEndpoints
 
         await using var command = db.CreateCommand("""
             SELECT id, kind, enabled
-            FROM admin_security.users
+            FROM da_admin.users
             WHERE id = @id
             LIMIT 1;
             """);
@@ -159,7 +159,7 @@ public static class InternalSecurityEndpoints
         var payloadHash = SHA256.HashData(payload);
 
         await using var insert = db.CreateCommand("""
-            INSERT INTO admin_security.audit_events
+            INSERT INTO da_admin.audit_events
                 (service, event_id, actor_id, occurred_at, correlation_id,
                  object_type, object_id, action, result, payload_hash)
             VALUES
@@ -181,7 +181,7 @@ public static class InternalSecurityEndpoints
         await using var existing = db.CreateCommand("""
             SELECT audit_id, actor_id, occurred_at, correlation_id,
                    object_type, object_id, action, result, payload_hash
-            FROM admin_security.audit_events
+            FROM da_admin.audit_events
             WHERE service = @service AND event_id = @event_id;
             """);
         existing.Parameters.AddWithValue("service", CoreWebService);
@@ -251,8 +251,8 @@ public static class InternalSecurityEndpoints
         var tokenHash = AdminSecurity.Security.SessionTokenSecurity.HashToken(token);
         await using var command = db.CreateCommand("""
             SELECT u.id, u.kind
-            FROM admin_security.sessions s
-            JOIN admin_security.users u ON u.id = s.user_id
+            FROM da_admin.sessions s
+            JOIN da_admin.users u ON u.id = s.user_id
             WHERE s.token_hash = @hash
               AND s.revoked_at IS NULL
               AND s.expires_at > NOW()
@@ -277,8 +277,8 @@ public static class InternalSecurityEndpoints
         await using var command = db.CreateCommand("""
             SELECT EXISTS (
                 SELECT 1
-                FROM admin_security.user_roles ur
-                JOIN admin_security.role_permissions rp ON rp.role_id = ur.role_id
+                FROM da_admin.user_roles ur
+                JOIN da_admin.role_permissions rp ON rp.role_id = ur.role_id
                 WHERE ur.user_id = @user_id
                   AND rp.permission_code = @action
             );
