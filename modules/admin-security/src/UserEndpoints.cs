@@ -149,9 +149,9 @@ public static class UserEndpoints
 
             await using var insert = db.CreateCommand("""
                 INSERT INTO da_admin.users
-                    (id, login, display_name, password_hash, kind, enabled)
+                    (id, login, display_name, password_hash, kind, enabled, must_change_password)
                 VALUES
-                    (@id, @login, @display, @password, @kind, @enabled);
+                    (@id, @login, @display, @password, @kind, @enabled, @must_change_password);
                 """, tx);
 
             insert.Parameters.AddWithValue("id", id);
@@ -160,6 +160,7 @@ public static class UserEndpoints
             insert.Parameters.AddWithValue("password", passwordHash);
             insert.Parameters.AddWithValue("kind", input.Kind);
             insert.Parameters.AddWithValue("enabled", input.Enabled ?? true);
+            insert.Parameters.AddWithValue("must_change_password", input.Kind == "employee");
 
             await insert.ExecuteNonQueryAsync(ct);
             await SetRolesAsync(db, tx, id, input.RoleIds, ct);
