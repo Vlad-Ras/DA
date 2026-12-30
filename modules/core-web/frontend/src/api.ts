@@ -198,6 +198,8 @@ export class ApiClient {
     private token?: string,
     private expired?: () => void,
     private transport: typeof fetch = fetch,
+    private actorId?: string,
+    private retryStorage?: Pick<Storage, "getItem" | "setItem" | "removeItem">,
   ) {}
   async request<T>(
     path: string,
@@ -302,14 +304,50 @@ export class ApiClient {
     etag?: string | null,
   ): Promise<ApiResult<T>> {
     const fingerprint = encodeApi([method, path, body ?? null, etag ?? null]);
+    let storage:
+      Pick<Storage, "getItem" | "setItem" | "removeItem"> | undefined;
+    let slot: string | undefined;
     let key = this.retries.get(fingerprint);
-    if (!key) {
-      key = crypto.randomUUID();
+    let wasRetry = Boolean(key);
+    try {
+      if (this.actorId) {
+        // Only a digest and random operation key are stored, never the token or request body.
+        const digest = await crypto.subtle.digest(
+          "SHA-256",
+          new TextEncoder().encode(encodeApi([this.actorId, fingerprint])),
+        );
+        slot =
+          "da.retry.v1." +
+          Array.from(new Uint8Array(digest), (byte) =>
+            byte.toString(16).padStart(2, "0"),
+          ).join("");
+        storage = this.retryStorage ?? window.sessionStorage;
+        key = storage.getItem(slot) ?? key;
+      }
+      wasRetry = Boolean(key);
+      key ??= crypto.randomUUID();
+      if (storage && slot) storage.setItem(slot, key);
       this.retries.set(fingerprint, key);
+    } catch {
+      throw new ApiError(
+        503,
+        "RETRY_STORAGE_UNAVAILABLE",
+        "Не удалось сохранить ключ операции. Запрос не отправлен.",
+      );
     }
+    const clear = () => {
+      if (this.retries.get(fingerprint) === key)
+        this.retries.delete(fingerprint);
+      try {
+        if (storage && slot && storage.getItem(slot) === key)
+          storage.removeItem(slot);
+      } catch {
+        // Never turn a confirmed server result into an unknown result.
+      }
+    };
     try {
       const result = await this.request<T>(path, { method, body, etag, key });
-      this.retries.delete(fingerprint);
+      clear();
       return result;
     } catch (error) {
       // Preserve the key when the server could have committed but the reply was lost.
@@ -317,9 +355,10 @@ export class ApiClient {
         error instanceof ApiError &&
         error.status < 500 &&
         error.status !== 429 &&
+        !(wasRetry && [401, 403].includes(error.status)) &&
         !(error.status === 409 && error.code === "REQUEST_IN_PROGRESS")
       )
-        this.retries.delete(fingerprint);
+        clear();
       throw error;
     }
   }
