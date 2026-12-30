@@ -68,6 +68,7 @@ public static class UserEndpoints
         var actor = await AuthorizeAsync(context, db, "users.read", ct);
         if (actor is null) return Results.Unauthorized();
         if (actor == Guid.Empty) return Results.Forbid();
+        if (actor == Guid.Empty) return Results.Forbid();
 
         if (page < 1 || pageSize < 1 || pageSize > 100)
             return Results.BadRequest();
@@ -127,6 +128,7 @@ public static class UserEndpoints
     {
         var actor = await AuthorizeAsync(context, db, "users.manage", ct);
         if (actor is null) return Results.Unauthorized();
+        if (actor == Guid.Empty) return Results.Forbid();
 
         if (string.IsNullOrWhiteSpace(input.Login) ||
             input.Login.Length > 128 ||
@@ -199,6 +201,7 @@ public static class UserEndpoints
     {
         var actor = await AuthorizeAsync(context, db, "users.read", ct);
         if (actor is null) return Results.Unauthorized();
+        if (actor == Guid.Empty) return Results.Forbid();
 
         var user = await ReadUserAsync(db, id, ct);
         if (user is null) return Results.NotFound();
@@ -218,6 +221,7 @@ public static class UserEndpoints
     {
         var actor = await AuthorizeAsync(context, db, "users.manage", ct);
         if (actor is null) return Results.Unauthorized();
+        if (actor == Guid.Empty) return Results.Forbid();
 
         if (input.IsEmpty ||
             (input.Login is not null &&
@@ -349,6 +353,11 @@ public static class UserEndpoints
             }
 
             await tx.CommitAsync(ct);
+        }
+        catch (ArgumentException)
+        {
+            await tx.RollbackAsync(ct);
+            return Results.BadRequest(new { error = "One or more role IDs do not exist." });
         }
         catch (ArgumentException)
         {
