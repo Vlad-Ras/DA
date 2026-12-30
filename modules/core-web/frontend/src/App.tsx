@@ -559,8 +559,9 @@ export function App() {
     setBlocked(null);
   }, []);
   const api = useMemo(
-    () => new ApiClient(session?.accessToken, logout),
-    [session?.accessToken, logout],
+    () =>
+      new ApiClient(session?.accessToken, logout, undefined, session?.user.id),
+    [session?.accessToken, session?.user.id, logout],
   );
   const sequence = useRef(0);
   const check = useCallback(

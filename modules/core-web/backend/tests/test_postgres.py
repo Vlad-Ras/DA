@@ -3078,3 +3078,116 @@ def test_order_assignment_deadline_notifications_atomic_and_current_scope(local_
             await engine.dispose()
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("status", [403, 404, 409])
+def test_definitive_first_pin_rejection_releases_intent(local_db, status) -> None:
+    from datetime import UTC, datetime
+    from uuid import UUID
+    from zoneinfo import ZoneInfo
+
+    from da_core.db import runtime_engine
+    from da_core.document_service import DocumentDraft, DocumentService, UnknownPinResult
+    from da_core.errors import ApiFailure
+    from da_core.materials_domain import DocumentVisibility
+    from da_core.order_service import OrderService
+    from da_core.orders_domain import Actor, OrderDraft
+
+    actor = Actor(
+        uuid4(),
+        "employee",
+        frozenset(
+            {
+                "orders.read",
+                "orders.write",
+                "orders.internal.read",
+                "orders.documents.read",
+                "orders.documents.manage",
+            }
+        ),
+    )
+
+    class Storage:
+        uncertain = False
+        concurrent = False
+        first_entered: asyncio.Event
+        release_first: asyncio.Event
+
+        async def pin(self, intent, bearer):
+            self.link = intent.id
+            if self.concurrent and not self.first_entered.is_set():
+                self.first_entered.set()
+                await self.release_first.wait()
+                raise ApiFailure(status, "REJECTED", "fixture")
+            if self.uncertain or self.concurrent:
+                raise UnknownPinResult()
+            raise ApiFailure(status, "REJECTED", "fixture")
+
+        async def lookup_pin(self, intent):
+            return None
+
+    storage = Storage()
+
+    async def refresh(bearer):
+        return actor
+
+    async def scenario() -> None:
+        engine = runtime_engine()
+        assert engine is not None
+        try:
+            docs = DocumentService(engine, lambda: datetime.now(UTC), storage, refresh)
+            order = await OrderService(engine, ZoneInfo("Europe/Moscow")).create(
+                actor, "fixture-create-rejection", OrderDraft(title="Rejected pin"), uuid4()
+            )
+            oid = UUID(order.data["id"])
+            draft = DocumentDraft(
+                file_id=uuid4(),
+                version_id=uuid4(),
+                category="working",
+                visibility=DocumentVisibility(audiences={"internal"}),
+            )
+            key = "fixture-pin-rejected"
+            with pytest.raises(ApiFailure) as error:
+                await docs.attach(actor, oid, draft, key, uuid4(), "fixture")
+            assert error.value.status == status
+            assert not await docs.version_protected(draft.file_id, draft.version_id)
+            rejected_id = storage.link
+            storage.uncertain = True
+            pending = await docs.attach(
+                actor, oid, draft, "fixture-pin-retry-new", uuid4(), "fixture"
+            )
+            assert pending.intent.id != rejected_id
+            assert pending.intent.state == "pending"
+            storage.uncertain = False
+            with pytest.raises(ApiFailure) as error:
+                await docs.attach(actor, oid, draft, "fixture-pin-retry-new", uuid4(), "fixture")
+            assert error.value.status == status
+            still_pending = await docs.reconcile(actor, oid, pending.intent.id, uuid4(), "fixture")
+            assert still_pending.intent.state == "pending"
+            assert await docs.version_protected(draft.file_id, draft.version_id)
+
+            # The first response arrives after a concurrent retry with an unknown result.
+            # It must not lift protection for the potentially committed second request.
+            second_draft = draft.model_copy(update={"version_id": uuid4()})
+            storage.concurrent = True
+            storage.first_entered = asyncio.Event()
+            storage.release_first = asyncio.Event()
+            concurrent_key = "fixture-concurrent-pin"
+            first = asyncio.create_task(
+                docs.attach(actor, oid, second_draft, concurrent_key, uuid4(), "fixture")
+            )
+            await asyncio.wait_for(storage.first_entered.wait(), timeout=5)
+            try:
+                second = await docs.attach(
+                    actor, oid, second_draft, concurrent_key, uuid4(), "fixture"
+                )
+            finally:
+                storage.release_first.set()
+            with pytest.raises(ApiFailure):
+                await first
+            assert second.intent.state == "pending"
+            assert await docs.version_protected(second_draft.file_id, second_draft.version_id)
+        finally:
+            await engine.dispose()
+
+    asyncio.run(scenario())

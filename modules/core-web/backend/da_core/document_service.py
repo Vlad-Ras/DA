@@ -407,6 +407,29 @@ class DocumentService:
                     creator=current.created_by,
                     mutating=current.intent.state == "pending",
                 )
+                if current.intent.state == "pending":
+                    # Mark every additional PUT before crossing the service boundary.
+                    # A rejection can release only a link with no other attempt.
+                    writeable(order)
+                    await validate_write_target(conn, current.intent)
+                    now = self.clock()
+                    retry_row = (
+                        (
+                            await conn.execute(
+                                update(document_links)
+                                .where(document_links.c.id == current.intent.id)
+                                .values(revision=current.revision + 1, updated_at=now)
+                                .returning(*document_links.c)
+                            )
+                        )
+                        .mappings()
+                        .one()
+                    )
+                    retried = snapshot(retry_row)
+                    await record(
+                        conn, actor, current, retried, "document.retry_pin", now, correlation
+                    )
+                    return retried
                 return current
             writeable(order)
             intent = DocumentIntent(
@@ -575,6 +598,37 @@ class DocumentService:
         self._pin_authorize(fresh)
         return fresh
 
+    async def _cancel_first_rejection(
+        self, actor: Actor, pending: DocumentSnapshot, correlation: UUID
+    ) -> None:
+        if pending.revision != 1:
+            return  # A previous or concurrent PUT may have committed.
+        async with self.engine.begin() as conn:
+            # Release our failed reservation even if the order was locked or
+            # access changed while B was processing. No new business access.
+            await conn.scalar(
+                select(orders.c.id).where(orders.c.id == pending.intent.order_id).with_for_update()
+            )
+            current = await get_link(conn, pending.intent.order_id, pending.intent.id)
+            if current.intent.state != "pending" or current.revision != 1:
+                return
+            now = self.clock()
+            row = (
+                (
+                    await conn.execute(
+                        update(document_links)
+                        .where(document_links.c.id == current.intent.id)
+                        .values(state="cancelled", revision=current.revision + 1, updated_at=now)
+                        .returning(*document_links.c)
+                    )
+                )
+                .mappings()
+                .one()
+            )
+            await record(
+                conn, actor, current, snapshot(row), "document.cancel_pin", now, correlation
+            )
+
     async def attach(
         self,
         actor: Actor,
@@ -597,6 +651,10 @@ class DocumentService:
             return await self.pending_for_actor(
                 await self._fresh(actor, bearer), order_id, pending.intent.id
             )
+        except ApiFailure as error:
+            if error.status in (403, 404, 409):
+                await self._cancel_first_rejection(actor, pending, correlation)
+            raise
         return await self._confirm(await self._fresh(actor, bearer), pending, receipt, correlation)
 
     async def pending_for_actor(

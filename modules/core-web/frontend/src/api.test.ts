@@ -122,3 +122,36 @@ describe("Контрактный API", () => {
     ).toBe(true);
   });
 });
+
+describe("Повтор записи после перезагрузки", () => {
+  it("сохраняет ключ до подтверждения результата и не смешивает пользователей", async () => {
+    const values = new Map<string, string>();
+    const storage = {
+      getItem: (key: string) => values.get(key) ?? null,
+      setItem: (key: string, value: string) => values.set(key, value),
+      removeItem: (key: string) => values.delete(key),
+    };
+    const keys: string[] = [];
+    let fail = true;
+    const transport: typeof fetch = vi.fn(async (_path, options) => {
+      keys.push(new Headers(options?.headers).get("Idempotency-Key")!);
+      if (fail) throw new TypeError("disconnected");
+      return json({ id: "created" });
+    });
+    const make = (actor: string) =>
+      new ApiClient("fixture", undefined, transport, actor, storage);
+    const body = { title: "Текст заказа не сохраняем" };
+    await expect(
+      make("first").mutate("POST", "/api/v1/orders", body),
+    ).rejects.toBeInstanceOf(ApiError);
+    expect([...values.keys()].join()).not.toContain(body.title);
+    fail = false;
+    await make("second").mutate("POST", "/api/v1/orders", body);
+    await make("first").mutate("POST", "/api/v1/orders", body);
+    expect(keys[0]).not.toBe(keys[1]);
+    expect(keys[0]).toBe(keys[2]);
+    expect(values.size).toBe(0);
+    await make("first").mutate("POST", "/api/v1/orders", body);
+    expect(keys[3]).not.toBe(keys[0]);
+  });
+});
