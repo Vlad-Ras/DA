@@ -44,15 +44,15 @@ public static class RoleEndpoints
                     u.kind = 'administrator'
                     AND EXISTS (
                         SELECT 1
-                        FROM admin_security.user_roles ur
-                        JOIN admin_security.role_permissions rp
+                        FROM da_admin.user_roles ur
+                        JOIN da_admin.role_permissions rp
                             ON rp.role_id = ur.role_id
                         WHERE ur.user_id = u.id
                           AND rp.permission_code = @permission
                     )
                 ) AS allowed
-            FROM admin_security.sessions s
-            JOIN admin_security.users u ON u.id = s.user_id
+            FROM da_admin.sessions s
+            JOIN da_admin.users u ON u.id = s.user_id
             WHERE s.token_hash = @hash
               AND s.revoked_at IS NULL
               AND s.expires_at > NOW()
@@ -109,14 +109,14 @@ public static class RoleEndpoints
             return Results.BadRequest();
 
         await using var countCmd =
-            db.CreateCommand("SELECT COUNT(*) FROM admin_security.roles;");
+            db.CreateCommand("SELECT COUNT(*) FROM da_admin.roles;");
 
         var total = Convert.ToInt64(
             await countCmd.ExecuteScalarAsync(ct));
 
         await using var cmd = db.CreateCommand("""
             SELECT id, name, version
-            FROM admin_security.roles
+            FROM da_admin.roles
             ORDER BY name
             LIMIT @limit OFFSET @offset;
             """);
@@ -225,7 +225,7 @@ public static class RoleEndpoints
             await using var cmd = connection.CreateCommand();
             cmd.Transaction = transaction;
             cmd.CommandText = """
-                INSERT INTO admin_security.roles (id, name)
+                INSERT INTO da_admin.roles (id, name)
                 VALUES (@id, @name);
                 """;
 
@@ -314,7 +314,7 @@ public static class RoleEndpoints
             check.Transaction = transaction;
             check.CommandText = """
                 SELECT name, version
-                FROM admin_security.roles
+                FROM da_admin.roles
                 WHERE id = @id
                 FOR UPDATE;
                 """;
@@ -342,7 +342,7 @@ public static class RoleEndpoints
             await using var update = connection.CreateCommand();
             update.Transaction = transaction;
             update.CommandText = """
-                UPDATE admin_security.roles
+                UPDATE da_admin.roles
                 SET name = @name,
                     version = @version
                 WHERE id = @id;
@@ -405,14 +405,14 @@ public static class RoleEndpoints
             return Results.BadRequest();
 
         await using var countCmd =
-            db.CreateCommand("SELECT COUNT(*) FROM admin_security.permissions;");
+            db.CreateCommand("SELECT COUNT(*) FROM da_admin.permissions;");
 
         var total = Convert.ToInt64(
             await countCmd.ExecuteScalarAsync(ct));
 
         await using var cmd = db.CreateCommand("""
             SELECT code
-            FROM admin_security.permissions
+            FROM da_admin.permissions
             ORDER BY code
             LIMIT @limit OFFSET @offset;
             """);
@@ -443,7 +443,7 @@ public static class RoleEndpoints
     {
         await using var cmd = db.CreateCommand("""
             SELECT name, version
-            FROM admin_security.roles
+            FROM da_admin.roles
             WHERE id = @id;
             """);
 
@@ -464,7 +464,7 @@ public static class RoleEndpoints
     {
         await using var cmd = db.CreateCommand("""
             SELECT permission_code
-            FROM admin_security.role_permissions
+            FROM da_admin.role_permissions
             WHERE role_id = @id
             ORDER BY permission_code;
             """);
@@ -491,7 +491,7 @@ public static class RoleEndpoints
 
         await using var cmd = db.CreateCommand("""
             SELECT COUNT(*)
-            FROM admin_security.permissions
+            FROM da_admin.permissions
             WHERE code = ANY(@codes);
             """);
 
@@ -514,7 +514,7 @@ public static class RoleEndpoints
         {
             delete.Transaction = transaction;
             delete.CommandText = """
-                DELETE FROM admin_security.role_permissions
+                DELETE FROM da_admin.role_permissions
                 WHERE role_id = @id;
                 """;
 
@@ -527,7 +527,7 @@ public static class RoleEndpoints
             await using var insert = connection.CreateCommand();
             insert.Transaction = transaction;
             insert.CommandText = """
-                INSERT INTO admin_security.role_permissions
+                INSERT INTO da_admin.role_permissions
                     (role_id, permission_code)
                 VALUES (@role, @permission);
                 """;
@@ -556,7 +556,7 @@ public static class RoleEndpoints
         await using var cmd = connection.CreateCommand();
         cmd.Transaction = transaction;
         cmd.CommandText = """
-            INSERT INTO admin_security.audit_events
+            INSERT INTO da_admin.audit_events
                 (service, event_id, actor_id, occurred_at,
                  correlation_id, object_type, object_id,
                  action, result, payload_hash)
