@@ -48,14 +48,14 @@ ALTER DEFAULT PRIVILEGES FOR ROLE da_files_migrate IN SCHEMA da_files GRANT USAG
 SELECT format('ALTER ROLE da_files IN DATABASE %I SET search_path TO da_files, pg_catalog', current_database()) \gexec
 SELECT format('ALTER ROLE da_files_migrate IN DATABASE %I SET search_path TO da_files, pg_catalog', current_database()) \gexec
 SELECT format('GRANT CONNECT ON DATABASE %I TO da_admin, da_admin_migrate', current_database()) \gexec
-CREATE SCHEMA IF NOT EXISTS admin_security AUTHORIZATION da_admin_migrate;
-SELECT 1 / CASE WHEN count(*) = 1 THEN 1 ELSE 0 END FROM pg_namespace n JOIN pg_roles r ON n.nspowner=r.oid WHERE n.nspname='admin_security' AND r.rolname='da_admin_migrate';
-REVOKE ALL ON SCHEMA admin_security FROM PUBLIC, da_core, da_files, da_admin;
-GRANT USAGE ON SCHEMA admin_security TO da_admin;
-GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA admin_security TO da_admin;
-GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA admin_security TO da_admin;
-ALTER DEFAULT PRIVILEGES FOR ROLE da_admin_migrate IN SCHEMA admin_security GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO da_admin;
-ALTER DEFAULT PRIVILEGES FOR ROLE da_admin_migrate IN SCHEMA admin_security GRANT USAGE, SELECT ON SEQUENCES TO da_admin;
-SELECT format('ALTER ROLE da_admin IN DATABASE %I SET search_path TO admin_security, pg_catalog', current_database()) \gexec
-SELECT format('ALTER ROLE da_admin_migrate IN DATABASE %I SET search_path TO admin_security, pg_catalog', current_database()) \gexec
+CREATE SCHEMA IF NOT EXISTS da_admin AUTHORIZATION da_admin_migrate;
+SELECT 1 / CASE WHEN count(*) = 1 THEN 1 ELSE 0 END FROM pg_namespace n JOIN pg_roles r ON n.nspowner=r.oid WHERE n.nspname='da_admin' AND r.rolname='da_admin_migrate';
+REVOKE ALL ON SCHEMA da_admin FROM PUBLIC, da_core, da_files, da_admin;
+GRANT USAGE ON SCHEMA da_admin TO da_admin;
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA da_admin TO da_admin;
+GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA da_admin TO da_admin;
+ALTER DEFAULT PRIVILEGES FOR ROLE da_admin_migrate IN SCHEMA da_admin GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO da_admin;
+ALTER DEFAULT PRIVILEGES FOR ROLE da_admin_migrate IN SCHEMA da_admin GRANT USAGE, SELECT ON SEQUENCES TO da_admin;
+SELECT format('ALTER ROLE da_admin IN DATABASE %I SET search_path TO da_admin, pg_catalog', current_database()) \gexec
+SELECT format('ALTER ROLE da_admin_migrate IN DATABASE %I SET search_path TO da_admin, pg_catalog', current_database()) \gexec
 COMMIT;

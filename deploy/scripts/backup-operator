@@ -98,7 +98,7 @@ job_id=$(
   db_sql <<SQL
 WITH candidate AS (
     SELECT id
-    FROM admin_security.backups
+    FROM da_admin.backups
     WHERE (
         state = 'pending'
         AND available_at <= NOW()
@@ -110,7 +110,7 @@ WITH candidate AS (
     FOR UPDATE SKIP LOCKED
     LIMIT 1
 )
-UPDATE admin_security.backups AS b
+UPDATE da_admin.backups AS b
 SET state = 'running',
     worker_id = '$WORKER_ID',
     attempts = b.attempts + 1,
@@ -153,7 +153,7 @@ job_completed=0
 
 mark_failed() {
   db_sql <<SQL
-UPDATE admin_security.backups
+UPDATE da_admin.backups
 SET state = 'failed',
     integrity = 'unknown',
     failure_code = 'operator_failed',
@@ -249,7 +249,7 @@ backup_size=$(( $(stat -c %s "$db_final") + $(stat -c %s "$files_final") ))
 # Complete the job only while it is still owned by this worker.
 updated_id=$(
   db_sql <<SQL
-UPDATE admin_security.backups
+UPDATE da_admin.backups
 SET state = 'complete',
     integrity = 'valid',
     size = $backup_size,

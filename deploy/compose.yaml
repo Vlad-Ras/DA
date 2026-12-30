@@ -100,7 +100,7 @@ services:
       DA_A_TO_D_TOKEN: "${DA_A_TO_D_TOKEN:-}"
       DA_D_TO_A_TOKEN: "${DA_D_TO_A_TOKEN:-}"
       DA_DB_USER: da_admin
-      DA_DB_SCHEMA: admin_security
+      DA_DB_SCHEMA: da_admin
       DA_DB_PASSWORD: "${DA_ADMIN_DB_PASSWORD:?set in private env}"
       DA_AUTH_SECRET: "${DA_AUTH_SECRET:?set in private env}"
       DA_BACKUP_ROOT: /data/backups
@@ -142,7 +142,7 @@ services:
     environment:
       <<: *migrate-env
       DA_DB_USER: da_admin_migrate
-      DA_DB_SCHEMA: admin_security
+      DA_DB_SCHEMA: da_admin
       DA_DB_PASSWORD: "${DA_ADMIN_MIGRATE_PASSWORD:?set in private env}"
   gateway:
     image: "${DA_NGINX_IMAGE:?set in private env}"
