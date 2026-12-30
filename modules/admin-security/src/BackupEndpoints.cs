@@ -46,7 +46,7 @@ public static class BackupEndpoints
         {
             count.CommandText = """
                 SELECT COUNT(*)
-                FROM admin_security.backups;
+                FROM da_admin.backups;
                 """;
 
             totalItems = (long)(await count.ExecuteScalarAsync() ?? 0L);
@@ -57,7 +57,7 @@ public static class BackupEndpoints
             command.CommandText = """
                 SELECT id, state, created_at, completed_at,
                        integrity, size
-                FROM admin_security.backups
+                FROM da_admin.backups
                 ORDER BY created_at DESC, id
                 LIMIT @limit OFFSET @offset;
                 """;
@@ -98,7 +98,7 @@ public static class BackupEndpoints
         command.CommandText = """
             SELECT id, state, created_at, completed_at,
                    integrity, size
-            FROM admin_security.backups
+            FROM da_admin.backups
             WHERE id = @id;
             """;
 
@@ -164,7 +164,7 @@ public static class BackupEndpoints
             lookup.Transaction = transaction;
             lookup.CommandText = """
                 SELECT backup_id, request_hash
-                FROM admin_security.backup_requests
+                FROM da_admin.backup_requests
                 WHERE actor_id = @actorId
                   AND idempotency_key = @key;
                 """;
@@ -209,7 +209,7 @@ public static class BackupEndpoints
         {
             createBackup.Transaction = transaction;
             createBackup.CommandText = """
-                INSERT INTO admin_security.backups (id, state)
+                INSERT INTO da_admin.backups (id, state)
                 VALUES (@id, 'pending');
                 """;
             createBackup.Parameters.AddWithValue("id", backupId);
@@ -221,7 +221,7 @@ public static class BackupEndpoints
         {
             createRequest.Transaction = transaction;
             createRequest.CommandText = """
-                INSERT INTO admin_security.backup_requests
+                INSERT INTO da_admin.backup_requests
                     (actor_id, idempotency_key, request_hash, backup_id)
                 VALUES
                     (@actorId, @key, @requestHash, @backupId);
@@ -261,7 +261,7 @@ public static class BackupEndpoints
         command.CommandText = """
             SELECT EXISTS (
                 SELECT 1
-                FROM admin_security.backups
+                FROM da_admin.backups
                 WHERE id = @id
             );
             """;
@@ -299,7 +299,7 @@ public static class BackupEndpoints
         command.CommandText = """
             SELECT id, backup_id, state, created_at,
                    completed_at, integrity
-            FROM admin_security.restore_jobs
+            FROM da_admin.restore_jobs
             WHERE id = @restoreId
               AND backup_id = @backupId;
             """;
@@ -348,14 +348,14 @@ public static class BackupEndpoints
                 u.id,
                 EXISTS (
                     SELECT 1
-                    FROM admin_security.user_roles ur
-                    JOIN admin_security.role_permissions rp
+                    FROM da_admin.user_roles ur
+                    JOIN da_admin.role_permissions rp
                       ON rp.role_id = ur.role_id
                     WHERE ur.user_id = u.id
                       AND rp.permission_code = 'backups.manage'
                 )
-            FROM admin_security.sessions s
-            JOIN admin_security.users u ON u.id = s.user_id
+            FROM da_admin.sessions s
+            JOIN da_admin.users u ON u.id = s.user_id
             WHERE s.token_hash = @tokenHash
               AND s.revoked_at IS NULL
               AND s.expires_at > NOW()
@@ -403,8 +403,8 @@ public static class BackupEndpoints
             SELECT
                 EXISTS (
                     SELECT 1
-                    FROM admin_security.sessions s
-                    JOIN admin_security.users u ON u.id = s.user_id
+                    FROM da_admin.sessions s
+                    JOIN da_admin.users u ON u.id = s.user_id
                     WHERE s.token_hash = @tokenHash
                       AND s.revoked_at IS NULL
                       AND s.expires_at > NOW()
@@ -412,10 +412,10 @@ public static class BackupEndpoints
                 ),
                 EXISTS (
                     SELECT 1
-                    FROM admin_security.sessions s
-                    JOIN admin_security.users u ON u.id = s.user_id
-                    JOIN admin_security.user_roles ur ON ur.user_id = u.id
-                    JOIN admin_security.role_permissions rp
+                    FROM da_admin.sessions s
+                    JOIN da_admin.users u ON u.id = s.user_id
+                    JOIN da_admin.user_roles ur ON ur.user_id = u.id
+                    JOIN da_admin.role_permissions rp
                         ON rp.role_id = ur.role_id
                     WHERE s.token_hash = @tokenHash
                       AND s.revoked_at IS NULL
