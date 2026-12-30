@@ -31,7 +31,7 @@ public static class IdentityEndpoints
             return Results.StatusCode(StatusCodes.Status429TooManyRequests);
 
         const string sql = """
-            SELECT id, login, display_name, password_hash, kind, enabled
+            SELECT id, login, display_name, password_hash, kind, enabled, must_change_password
             FROM da_admin.users
             WHERE LOWER(login) = LOWER(@login)
             LIMIT 1;
@@ -58,7 +58,8 @@ public static class IdentityEndpoints
             reader.GetString(2),
             reader.GetString(3),
             reader.GetString(4),
-            reader.GetBoolean(5));
+            reader.GetBoolean(5),
+            reader.GetBoolean(6));
 
         await reader.CloseAsync();
 
@@ -101,7 +102,8 @@ public static class IdentityEndpoints
             accessToken = token,
             expiresAt,
             user = publicUser,
-            permissions
+            permissions,
+            mustChangePassword = user.MustChangePassword
         }, statusCode: StatusCodes.Status200OK);
     }
 
@@ -170,7 +172,7 @@ public static class IdentityEndpoints
 
         await using var command = db.CreateCommand("""
             SELECT u.id, u.login, u.display_name,
-                   u.password_hash, u.kind, u.enabled
+                   u.password_hash, u.kind, u.enabled, u.must_change_password
             FROM da_admin.sessions s
             JOIN da_admin.users u ON u.id = s.user_id
             WHERE s.token_hash = @token_hash
@@ -194,7 +196,8 @@ public static class IdentityEndpoints
             reader.GetString(2),
             reader.GetString(3),
             reader.GetString(4),
-            reader.GetBoolean(5));
+            reader.GetBoolean(5),
+            reader.GetBoolean(6));
     }
 
     private static string? GetBearerToken(HttpContext context)
@@ -394,7 +397,8 @@ public static class IdentityEndpoints
         string DisplayName,
         string PasswordHash,
         string Kind,
-        bool Enabled);
+        bool Enabled,
+        bool MustChangePassword);
 }
 
 public sealed record LoginRequest(string Login, string Password);
