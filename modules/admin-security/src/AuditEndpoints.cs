@@ -1,87 +1,10 @@
-using System.Security.Cryptography;
-using System.Text.Json;
-using System.Text;
-using Npgsql;
+﻿using Npgsql;
 
 public static class AuditEndpoints
 {
     public static void MapAuditEndpoints(this WebApplication app)
     {
         app.MapGet("/api/v1/audit", ListAsync);
-        app.MapPost("/internal/v1/audit/events", RecordDeferredAsync);
-    }
-
-    public sealed record DeferredAudit(Guid EventId, Guid ActorId, DateTimeOffset OccurredAt,
-        Guid CorrelationId, string ObjectType, Guid ObjectId, string Action, string Result);
-
-    private static IResult Error(int status, string code, string message) =>
-        Results.Json(new { code, message, requestId = Guid.NewGuid() }, statusCode: status);
-
-    private static readonly HashSet<string> AuditTypes = new(StringComparer.Ordinal)
-    { "system", "order", "workflow", "comment", "file", "version", "upload",
-      "intake", "user", "role", "audit", "mail", "backup", "document", "partner_task", "inquiry" };
-
-    private static async Task<IResult> RecordDeferredAsync(DeferredAudit request,
-        HttpContext context, IConfiguration config, NpgsqlDataSource db, CancellationToken ct)
-    {
-        if (context.Request.Headers["X-Service-Token"].Count != 1)
-            return Error(403, "FORBIDDEN", "Service access denied.");
-        var supplied = context.Request.Headers["X-Service-Token"].ToString();
-        var expected = config["DA_A_TO_D_TOKEN"];
-        if (string.IsNullOrWhiteSpace(expected) ||
-            !CryptographicOperations.FixedTimeEquals(Encoding.UTF8.GetBytes(supplied), Encoding.UTF8.GetBytes(expected)))
-            return Error(403, "FORBIDDEN", "Service access denied.");
-        if (request.EventId == Guid.Empty || request.ActorId == Guid.Empty ||
-            request.CorrelationId == Guid.Empty || request.ObjectId == Guid.Empty ||
-            request.OccurredAt == default || request.OccurredAt.Offset != TimeSpan.Zero ||
-            !AuditTypes.Contains(request.ObjectType) || string.IsNullOrWhiteSpace(request.Action) ||
-            request.Action.Length > 128 || request.Result is not ("success" or "failure"))
-            return Error(400, "INVALID_REQUEST", "Invalid audit event.");
-        const string service = "core-web";
-        var payloadHash = SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(request));
-        await using var connection = await db.OpenConnectionAsync(ct);
-        await using var tx = await connection.BeginTransactionAsync(ct);
-        await using var insert = new NpgsqlCommand("""
-            INSERT INTO da_admin.audit_events
-              (service,event_id,actor_id,occurred_at,correlation_id,object_type,object_id,action,result,payload_hash)
-            VALUES
-              (@service,@event,@actor,@occurred,@correlation,@type,@object,@action,@result,@hash)
-            ON CONFLICT (service,event_id) DO NOTHING
-            RETURNING audit_id
-            """,connection,tx);
-        insert.Parameters.AddWithValue("service", service);
-        insert.Parameters.AddWithValue("event", request.EventId);
-        insert.Parameters.AddWithValue("actor", request.ActorId);
-        insert.Parameters.AddWithValue("occurred", request.OccurredAt);
-        insert.Parameters.AddWithValue("correlation", request.CorrelationId);
-        insert.Parameters.AddWithValue("type", request.ObjectType);
-        insert.Parameters.AddWithValue("object", request.ObjectId);
-        insert.Parameters.AddWithValue("action", request.Action);
-        insert.Parameters.AddWithValue("result", request.Result);
-        insert.Parameters.AddWithValue("hash", payloadHash);
-        var inserted = await insert.ExecuteScalarAsync(ct);
-        Guid auditId;
-        if (inserted is Guid id) auditId = id;
-        else
-        {
-            await using var prior = new NpgsqlCommand("""
-                SELECT audit_id,payload_hash FROM da_admin.audit_events
-                WHERE service=@service AND event_id=@event
-                """, connection, tx);
-            prior.Parameters.AddWithValue("service", service);
-            prior.Parameters.AddWithValue("event", request.EventId);
-            await using var reader = await prior.ExecuteReaderAsync(ct);
-            if (!await reader.ReadAsync(ct))
-                return Error(503, "MODULE_UNAVAILABLE", "Audit record unavailable.");
-            auditId = reader.GetGuid(0);
-            if (!CryptographicOperations.FixedTimeEquals(reader.GetFieldValue<byte[]>(1), payloadHash))
-                return Error(409, "CONFLICT", "Event already exists with different content.");
-            await reader.CloseAsync();
-        }
-        await tx.CommitAsync(ct);
-        return Results.Json(new { eventId = request.EventId, auditId, actorId = request.ActorId,
-            occurredAt = request.OccurredAt, correlationId = request.CorrelationId, service },
-            statusCode: inserted is Guid ? 201 : 200);
     }
 
     private static async Task<IResult> ListAsync(

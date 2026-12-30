@@ -1,9 +1,12 @@
 using System.Security.Cryptography;
+using System.Text;
 using Npgsql;
 
 public static class IdentityEndpoints
 {
     private static readonly TimeSpan SessionLifetime = TimeSpan.FromHours(8);
+    private static readonly TimeSpan LoginWindow = TimeSpan.FromMinutes(15);
+    private const int LoginFailureLimit = 5;
 
     public static void MapIdentityEndpoints(this WebApplication app)
     {
@@ -12,120 +15,23 @@ public static class IdentityEndpoints
         group.MapPost("/login", LoginAsync);
         group.MapPost("/logout", LogoutAsync);
         group.MapGet("/me", MeAsync);
-        app.MapPost("/internal/v1/auth/check", CheckAccessAsync);
-        app.MapGet("/internal/v1/users/{id:guid}/identity", GetIdentityAsync);
     }
-
-    private static bool ServiceAuthorized(HttpContext context, IConfiguration config, bool allowGeneral)
-    {
-        if (context.Request.Headers["X-Service-Token"].Count != 1)
-            return false;
-        var provided = context.Request.Headers["X-Service-Token"].ToString();
-        bool Match(string? expected) => !string.IsNullOrWhiteSpace(expected) &&
-            CryptographicOperations.FixedTimeEquals(
-                System.Text.Encoding.UTF8.GetBytes(provided),
-                System.Text.Encoding.UTF8.GetBytes(expected));
-        return Match(config["DA_A_TO_D_TOKEN"]) ||
-            (allowGeneral && Match(config["DA_INTERNAL_TOKEN"]));
-    }
-
-    private static IResult Error(int status, string code, string message) =>
-        Results.Json(new { code, message, requestId = Guid.NewGuid() }, statusCode: status);
-
-    private static async Task<IResult> GetIdentityAsync(Guid id, HttpContext context,
-        IConfiguration config, NpgsqlDataSource db, CancellationToken ct)
-    {
-        if (!ServiceAuthorized(context, config, false))
-            return Error(403, "FORBIDDEN", "Service access denied.");
-        await using var cmd = db.CreateCommand(
-            "SELECT id, kind, enabled FROM da_admin.users WHERE id = @id");
-        cmd.Parameters.AddWithValue("id", id);
-        await using var reader = await cmd.ExecuteReaderAsync(ct);
-        if (!await reader.ReadAsync(ct))
-            return Error(404, "NOT_FOUND", "User not found.");
-        return Results.Ok(new { id = reader.GetGuid(0), kind = reader.GetString(1), enabled = reader.GetBoolean(2) });
-    }
-
-    private static readonly HashSet<string> AccessTypes = new(StringComparer.Ordinal)
-    { "system", "order", "workflow", "comment", "file", "version", "upload",
-      "intake", "user", "role", "audit", "mail", "backup" };
-
-    private static async Task<IResult> CheckAccessAsync(AccessRequest request, HttpContext context,
-        IConfiguration config, NpgsqlDataSource db, CancellationToken ct)
-    {
-        if (!ServiceAuthorized(context, config, true))
-            return Error(403, "FORBIDDEN", "Service access denied.");
-        if (string.IsNullOrWhiteSpace(request.Action) || !AccessTypes.Contains(request.ObjectType))
-            return Error(400, "INVALID_REQUEST", "Invalid access request.");
-        var session = await GetSessionAsync(context, db, ct);
-        if (session is null)
-            return Error(401, "UNAUTHORIZED", "Invalid session.");
-        var perms = await GetPermissionsAsync(db, session.Id, session.Kind, ct);
-        var allowed = perms.Contains(request.Action, StringComparer.Ordinal);
-        // A alone authorizes individual objects. B and D must not infer order membership.
-        var orderId = request.OrderId ?? (request.ObjectType == "order" ? request.ObjectId : null);
-        if (allowed && orderId.HasValue)
-        {
-            var url = config["DA_CORE_URL"];
-            var token = config["DA_D_TO_A_TOKEN"];
-            if (string.IsNullOrWhiteSpace(url) || string.IsNullOrWhiteSpace(token))
-                return Error(503, "MODULE_UNAVAILABLE", "Order membership unavailable.");
-            try
-            {
-                using var handler = new HttpClientHandler { AllowAutoRedirect = false };
-                using var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(3) };
-                using var query = new HttpRequestMessage(HttpMethod.Get,
-                    url.TrimEnd('/') + $"/internal/v1/orders/{orderId.Value}/access/{session.Id}");
-                query.Headers.Add("X-Service-Token", token);
-                using var response = await client.SendAsync(query, ct);
-                if (response.StatusCode == System.Net.HttpStatusCode.NotFound) allowed = false;
-                else if (response.IsSuccessStatusCode)
-                {
-                    var membership = await response.Content.ReadFromJsonAsync<OrderMembership>(cancellationToken: ct);
-                    if (membership is null || membership.OrderId != orderId.Value ||
-                        membership.UserId != session.Id || membership.Kinds is null)
-                        return Error(503, "MODULE_UNAVAILABLE", "Order membership unavailable.");
-                    var kind = session.Kind == "administrator" ? "employee" : session.Kind;
-                    allowed = membership.Kinds.Contains(kind, StringComparer.Ordinal);
-                }
-                else return Error(503, "MODULE_UNAVAILABLE", "Order membership unavailable.");
-            }
-            catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or System.Text.Json.JsonException)
-            {
-                return Error(503, "MODULE_UNAVAILABLE", "Order membership unavailable.");
-            }
-        }
-        else if (allowed && request.ObjectId.HasValue &&
-                 request.ObjectType is "file" or "version" or "upload" or "comment")
-            allowed = false;
-        return Results.Ok(new { allowed, userId = session.Id });
-    }
-
-    public sealed record AccessRequest(string Action, string ObjectType, Guid? ObjectId, Guid? OrderId);
-    public sealed record OrderMembership(Guid OrderId, Guid UserId, string[] Kinds, bool Archived);
 
     private static async Task<IResult> LoginAsync(
         LoginRequest request,
-        HttpContext context,
-        LoginRateLimiter limiter,
         NpgsqlDataSource db,
         CancellationToken cancellationToken)
     {
-        // Limit admitted login attempts before database or password work.
-        // Never trust forwarded addresses supplied by the caller.
-        var retry = limiter.Admit(request.Login);
-        if (retry > 0)
-        {
-            context.Response.Headers.RetryAfter = retry.ToString(System.Globalization.CultureInfo.InvariantCulture);
-            return Error(429, "RATE_LIMITED", "Too many login attempts.");
-        }
+        if (string.IsNullOrWhiteSpace(request.Login) ||
+            string.IsNullOrEmpty(request.Password))
+            return Results.BadRequest();
 
-        if (string.IsNullOrWhiteSpace(request.Login) || request.Login.Trim().Length > 128 ||
-            string.IsNullOrEmpty(request.Password) || request.Password.Length > 4096)
-            return Error(400, "INVALID_REQUEST", "Invalid login or password.");
+        var loginKey = CreateLoginAttemptKey(request.Login);
+        if (await IsLoginBlockedAsync(db, loginKey, cancellationToken))
+            return Results.StatusCode(StatusCodes.Status429TooManyRequests);
 
         const string sql = """
-            SELECT id, login, display_name, password_hash, kind, enabled
+            SELECT id, login, display_name, password_hash, kind, enabled, must_change_password
             FROM da_admin.users
             WHERE LOWER(login) = LOWER(@login)
             LIMIT 1;
@@ -138,7 +44,13 @@ public static class IdentityEndpoints
             await command.ExecuteReaderAsync(cancellationToken);
 
         if (!await reader.ReadAsync(cancellationToken))
-            return Results.Unauthorized();
+        {
+            await reader.CloseAsync();
+            var blocked = await RegisterLoginFailureAsync(db, loginKey, cancellationToken);
+            return blocked
+                ? Results.StatusCode(StatusCodes.Status429TooManyRequests)
+                : Results.Unauthorized();
+        }
 
         var user = new UserData(
             reader.GetGuid(0),
@@ -146,14 +58,31 @@ public static class IdentityEndpoints
             reader.GetString(2),
             reader.GetString(3),
             reader.GetString(4),
-            reader.GetBoolean(5));
+            reader.GetBoolean(5),
+            reader.GetBoolean(6));
 
         await reader.CloseAsync();
 
         if (!user.Enabled ||
             !AdminSecurity.Security.PasswordSecurity.Verify(
                 request.Password, user.PasswordHash))
-            return Results.Unauthorized();
+        {
+            var blocked = await RegisterLoginFailureAsync(db, loginKey, cancellationToken);
+            return blocked
+                ? Results.StatusCode(StatusCodes.Status429TooManyRequests)
+                : Results.Unauthorized();
+        }
+
+        await ResetLoginAttemptsAsync(db, loginKey, cancellationToken);
+
+        await using (var loginStamp = db.CreateCommand("""
+            UPDATE da_admin.users SET last_login_at = NOW()
+            WHERE id = @id;
+            """))
+        {
+            loginStamp.Parameters.AddWithValue("id", user.Id);
+            await loginStamp.ExecuteNonQueryAsync(cancellationToken);
+        }
 
         var token = AdminSecurity.Security.SessionTokenSecurity.CreateToken();
         var tokenHash =
@@ -182,7 +111,8 @@ public static class IdentityEndpoints
             accessToken = token,
             expiresAt,
             user = publicUser,
-            permissions
+            permissions,
+            mustChangePassword = user.MustChangePassword
         }, statusCode: StatusCodes.Status200OK);
     }
 
@@ -251,7 +181,7 @@ public static class IdentityEndpoints
 
         await using var command = db.CreateCommand("""
             SELECT u.id, u.login, u.display_name,
-                   u.password_hash, u.kind, u.enabled
+                   u.password_hash, u.kind, u.enabled, u.must_change_password
             FROM da_admin.sessions s
             JOIN da_admin.users u ON u.id = s.user_id
             WHERE s.token_hash = @token_hash
@@ -275,12 +205,12 @@ public static class IdentityEndpoints
             reader.GetString(2),
             reader.GetString(3),
             reader.GetString(4),
-            reader.GetBoolean(5));
+            reader.GetBoolean(5),
+            reader.GetBoolean(6));
     }
 
     private static string? GetBearerToken(HttpContext context)
     {
-        if (context.Request.Headers.Authorization.Count != 1) return null;
         var header = context.Request.Headers.Authorization.ToString();
 
         if (!header.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase))
@@ -388,13 +318,96 @@ public static class IdentityEndpoints
         return permissions;
     }
 
+    private static string CreateLoginAttemptKey(string login)
+    {
+        var normalized = login.Trim().ToUpperInvariant();
+        var bytes = Encoding.UTF8.GetBytes(normalized);
+        return Convert.ToHexString(SHA256.HashData(bytes));
+    }
+
+    private static async Task<bool> IsLoginBlockedAsync(
+        NpgsqlDataSource db,
+        string loginKey,
+        CancellationToken cancellationToken)
+    {
+        await using var command = db.CreateCommand("""
+            SELECT EXISTS (
+                SELECT 1
+                FROM da_admin.login_attempts
+                WHERE login_key = @login_key
+                  AND blocked_until > NOW()
+            );
+            """);
+
+        command.Parameters.AddWithValue("login_key", loginKey);
+
+        return (bool)(await command.ExecuteScalarAsync(cancellationToken))!;
+    }
+
+    private static async Task<bool> RegisterLoginFailureAsync(
+        NpgsqlDataSource db,
+        string loginKey,
+        CancellationToken cancellationToken)
+    {
+        await using var command = db.CreateCommand("""
+            INSERT INTO da_admin.login_attempts
+                (login_key, failed_count, window_started_at, blocked_until)
+            VALUES
+                (@login_key, 1, NOW(), NULL)
+            ON CONFLICT (login_key) DO UPDATE
+            SET
+                failed_count = CASE
+                    WHEN da_admin.login_attempts.window_started_at
+                         <= NOW() - (@window_minutes * INTERVAL '1 minute')
+                    THEN 1
+                    ELSE da_admin.login_attempts.failed_count + 1
+                END,
+                window_started_at = CASE
+                    WHEN da_admin.login_attempts.window_started_at
+                         <= NOW() - (@window_minutes * INTERVAL '1 minute')
+                    THEN NOW()
+                    ELSE da_admin.login_attempts.window_started_at
+                END,
+                blocked_until = CASE
+                    WHEN da_admin.login_attempts.window_started_at
+                         <= NOW() - (@window_minutes * INTERVAL '1 minute')
+                    THEN NULL
+                    WHEN da_admin.login_attempts.failed_count + 1 >= @failure_limit
+                    THEN NOW() + (@window_minutes * INTERVAL '1 minute')
+                    ELSE da_admin.login_attempts.blocked_until
+                END
+            RETURNING COALESCE(blocked_until > NOW(), FALSE);
+            """);
+
+        command.Parameters.AddWithValue("login_key", loginKey);
+        command.Parameters.AddWithValue("window_minutes", LoginWindow.TotalMinutes);
+        command.Parameters.AddWithValue("failure_limit", LoginFailureLimit);
+
+        return (bool)(await command.ExecuteScalarAsync(cancellationToken))!;
+    }
+
+    private static async Task ResetLoginAttemptsAsync(
+        NpgsqlDataSource db,
+        string loginKey,
+        CancellationToken cancellationToken)
+    {
+        await using var command = db.CreateCommand("""
+            DELETE FROM da_admin.login_attempts
+            WHERE login_key = @login_key;
+            """);
+
+        command.Parameters.AddWithValue("login_key", loginKey);
+
+        await command.ExecuteNonQueryAsync(cancellationToken);
+    }
     private sealed record UserData(
         Guid Id,
         string Login,
         string DisplayName,
         string PasswordHash,
         string Kind,
-        bool Enabled);
+        bool Enabled,
+        bool MustChangePassword);
 }
 
 public sealed record LoginRequest(string Login, string Password);

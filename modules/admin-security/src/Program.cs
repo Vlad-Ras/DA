@@ -10,13 +10,13 @@ if (args.Length > 0 && !isHealthCommand && !isMigrateCommand)
         "Supported commands: health, migrate apply.");
 }
 
-// Команды контейнера не передаём в конфигурацию ASP.NET.
 var builder = WebApplication.CreateBuilder(
     isHealthCommand || isMigrateCommand
         ? Array.Empty<string>()
         : args);
 
 builder.Services.AddEndpointsApiExplorer();
+builder.Services.AddHttpClient();
 builder.Services.AddSwaggerGen();
 
 var isDevelopment = builder.Environment.IsDevelopment();
@@ -49,7 +49,7 @@ var connectionString = new NpgsqlConnectionStringBuilder
     Database = GetDatabaseSetting("DA_DB_NAME", "da"),
     Username = GetDatabaseSetting("DA_DB_USER", "da"),
     Password = GetDatabaseSetting("DA_DB_PASSWORD"),
-    SearchPath = GetDatabaseSetting("DA_DB_SCHEMA", "public"),
+    SearchPath = GetDatabaseSetting("DA_DB_SCHEMA", "da_admin"),
     Timeout = 3,
     CommandTimeout = 3
 }.ConnectionString;
@@ -59,26 +59,30 @@ var dataSource = NpgsqlDataSource.Create(connectionString);
 builder.Services.AddSingleton(dataSource);
 builder.Services.AddSingleton<DatabaseHealthCheck>();
 builder.Services.AddSingleton<MigrationRunner>();
-builder.Services.AddSingleton<TimeProvider>(TimeProvider.System);
-builder.Services.AddSingleton<LoginRateLimiter>();
 
 var app = builder.Build();
 
 app.Use(async (context, next) =>
 {
-    if (context.Request.Path.StartsWithSegments("/api/v1/auth") ||
-        context.Request.Path.StartsWithSegments("/internal/v1"))
+    var path = context.Request.Path;
+    if (path.StartsWithSegments("/api/v1/auth") ||
+        path.StartsWithSegments("/internal/v1"))
+    {
         context.Response.Headers.CacheControl = "no-store";
+        context.Response.Headers.Pragma = "no-cache";
+    }
     await next();
 });
+
 app.MapIdentityEndpoints();
+app.MapAccountLifecycleEndpoints();
+app.MapInternalSecurityEndpoints();
 app.MapUserEndpoints();
 app.MapRoleEndpoints();
 app.MapAuditEndpoints();
 app.MapMailSettingsEndpoints();
 app.MapBackupEndpoints();
 
-// Режим проверки готовности контейнера.
 if (isHealthCommand)
 {
     var healthCheck =
@@ -89,7 +93,6 @@ if (isHealthCommand)
     return isReady ? 0 : 1;
 }
 
-// Режим применения миграций.
 if (isMigrateCommand)
 {
     var migrationRunner =
