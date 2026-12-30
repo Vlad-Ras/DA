@@ -17,7 +17,7 @@ public sealed class MigrationRunner(
             SELECT EXISTS (
                 SELECT 1
                 FROM information_schema.schemata
-                WHERE schema_name = 'admin_security'
+                WHERE schema_name = 'da_admin'
             );
             """, connection))
         {
@@ -27,14 +27,14 @@ public sealed class MigrationRunner(
             if (!schemaExists)
             {
                 throw new InvalidOperationException(
-                    "Database schema 'admin_security' does not exist. " +
+                    "Database schema 'da_admin' does not exist. " +
                     "Run database role provisioning first.");
             }
         }
 
         // Журнал миграций создаётся миграционной ролью.
         await using (var setup = new NpgsqlCommand("""
-            CREATE TABLE IF NOT EXISTS admin_security.schema_migrations (
+            CREATE TABLE IF NOT EXISTS da_admin.schema_migrations (
                 name VARCHAR(255) PRIMARY KEY,
                 applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
             );
@@ -72,7 +72,7 @@ public sealed class MigrationRunner(
                 """
                 SELECT EXISTS (
                     SELECT 1
-                    FROM admin_security.schema_migrations
+                    FROM da_admin.schema_migrations
                     WHERE name = @name
                 );
                 """,
@@ -108,7 +108,7 @@ public sealed class MigrationRunner(
 
             await using (var record = new NpgsqlCommand(
                 """
-                INSERT INTO admin_security.schema_migrations (name)
+                INSERT INTO da_admin.schema_migrations (name)
                 VALUES (@name);
                 """,
                 connection,
