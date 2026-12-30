@@ -171,6 +171,11 @@ public static class UserEndpoints
 
             return Results.Json(user, statusCode: 201);
         }
+        catch (ArgumentException)
+        {
+            await tx.RollbackAsync(ct);
+            return Results.BadRequest(new { error = "One or more role IDs do not exist." });
+        }
         catch (PostgresException ex) when (ex.SqlState == "23505")
         {
             await tx.RollbackAsync(ct);
@@ -263,6 +268,34 @@ public static class UserEndpoints
 
             var newEnabled = input.Enabled ?? oldEnabled;
             var newKind = input.Kind ?? oldKind;
+
+            if (oldEnabled && oldKind == "administrator" &&
+                (!newEnabled || newKind != "administrator"))
+            {
+                await using var adminLock = db.CreateCommand(
+                    "SELECT pg_advisory_xact_lock(73194202);", tx);
+                await adminLock.ExecuteNonQueryAsync(ct);
+
+                await using var remainingAdmins = db.CreateCommand("""
+                    SELECT COUNT(*)
+                    FROM da_admin.users
+                    WHERE enabled = TRUE
+                      AND kind = 'administrator'
+                      AND id <> @id;
+                    """, tx);
+                remainingAdmins.Parameters.AddWithValue("id", id);
+
+                var count = Convert.ToInt32(
+                    await remainingAdmins.ExecuteScalarAsync(ct));
+                if (count == 0)
+                {
+                    await tx.RollbackAsync(ct);
+                    return Results.Conflict(new {
+                        error = "The last enabled administrator cannot be disabled or demoted."
+                    });
+                }
+            }
+
             var revokeSessions =
                 (oldEnabled && !newEnabled) ||
                 input.Password is not null ||
@@ -308,6 +341,11 @@ public static class UserEndpoints
             }
 
             await tx.CommitAsync(ct);
+        }
+        catch (ArgumentException)
+        {
+            await tx.RollbackAsync(ct);
+            return Results.BadRequest(new { error = "One or more role IDs do not exist." });
         }
         catch (PostgresException ex) when (ex.SqlState == "23505")
         {
