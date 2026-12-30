@@ -1,4 +1,4 @@
-CREATE TABLE IF NOT EXISTS admin_security.backups (
+CREATE TABLE IF NOT EXISTS da_admin.backups (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
 
     state VARCHAR(16) NOT NULL DEFAULT 'pending'
@@ -21,17 +21,17 @@ CREATE TABLE IF NOT EXISTS admin_security.backups (
 );
 
 CREATE INDEX IF NOT EXISTS ix_backups_created_at
-    ON admin_security.backups (created_at DESC);
+    ON da_admin.backups (created_at DESC);
 
 CREATE INDEX IF NOT EXISTS ix_backups_state
-    ON admin_security.backups (state);
+    ON da_admin.backups (state);
 
 
-CREATE TABLE IF NOT EXISTS admin_security.restore_jobs (
+CREATE TABLE IF NOT EXISTS da_admin.restore_jobs (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
 
     backup_id UUID NOT NULL
-        REFERENCES admin_security.backups(id),
+        REFERENCES da_admin.backups(id),
 
     state VARCHAR(16) NOT NULL DEFAULT 'pending'
         CHECK (state IN ('pending', 'running', 'complete', 'failed')),
@@ -50,21 +50,21 @@ CREATE TABLE IF NOT EXISTS admin_security.restore_jobs (
 );
 
 CREATE INDEX IF NOT EXISTS ix_restore_jobs_backup_id
-    ON admin_security.restore_jobs (backup_id);
+    ON da_admin.restore_jobs (backup_id);
 
 CREATE INDEX IF NOT EXISTS ix_restore_jobs_created_at
-    ON admin_security.restore_jobs (created_at DESC);
+    ON da_admin.restore_jobs (created_at DESC);
 
 
-CREATE TABLE IF NOT EXISTS admin_security.backup_requests (
+CREATE TABLE IF NOT EXISTS da_admin.backup_requests (
     actor_id UUID NOT NULL
-        REFERENCES admin_security.users(id),
+        REFERENCES da_admin.users(id),
 
     idempotency_key VARCHAR(255) NOT NULL,
     request_hash BYTEA NOT NULL,
 
     backup_id UUID NOT NULL
-        REFERENCES admin_security.backups(id),
+        REFERENCES da_admin.backups(id),
 
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
 
@@ -72,29 +72,29 @@ CREATE TABLE IF NOT EXISTS admin_security.backup_requests (
 );
 
 
-CREATE TABLE IF NOT EXISTS admin_security.restore_requests (
+CREATE TABLE IF NOT EXISTS da_admin.restore_requests (
     actor_id UUID NOT NULL
-        REFERENCES admin_security.users(id),
+        REFERENCES da_admin.users(id),
 
     idempotency_key VARCHAR(255) NOT NULL,
     request_hash BYTEA NOT NULL,
 
     restore_id UUID NOT NULL
-        REFERENCES admin_security.restore_jobs(id),
+        REFERENCES da_admin.restore_jobs(id),
 
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
 
     PRIMARY KEY (actor_id, idempotency_key)
 );
 
-ALTER TABLE admin_security.backups
+ALTER TABLE da_admin.backups
     ADD COLUMN IF NOT EXISTS version BIGINT NOT NULL DEFAULT 1;
 
-ALTER TABLE admin_security.backups
+ALTER TABLE da_admin.backups
     ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
 
-ALTER TABLE admin_security.restore_jobs
+ALTER TABLE da_admin.restore_jobs
     ADD COLUMN IF NOT EXISTS version BIGINT NOT NULL DEFAULT 1;
 
-ALTER TABLE admin_security.restore_jobs
+ALTER TABLE da_admin.restore_jobs
     ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
