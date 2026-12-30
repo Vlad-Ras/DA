@@ -31,25 +31,31 @@ public static class UserEndpoints
         var hash = AdminSecurity.Security.SessionTokenSecurity.HashToken(token);
 
         await using var cmd = db.CreateCommand("""
-            SELECT u.id
+            SELECT u.id,
+                   EXISTS (
+                       SELECT 1
+                       FROM da_admin.user_roles ur
+                       JOIN da_admin.role_permissions rp ON rp.role_id = ur.role_id
+                       WHERE ur.user_id = u.id
+                         AND rp.permission_code = @permission
+                   ) AS allowed
             FROM da_admin.sessions s
             JOIN da_admin.users u ON u.id = s.user_id
-            JOIN da_admin.user_roles ur ON ur.user_id = u.id
-            JOIN da_admin.role_permissions rp ON rp.role_id = ur.role_id
             WHERE s.token_hash = @hash
               AND s.revoked_at IS NULL
               AND s.expires_at > NOW()
               AND u.enabled = TRUE
               AND u.kind = 'administrator'
-              AND rp.permission_code = @permission
             LIMIT 1;
             """);
 
         cmd.Parameters.AddWithValue("hash", hash);
         cmd.Parameters.AddWithValue("permission", permission);
 
-        var result = await cmd.ExecuteScalarAsync(ct);
-        return result is Guid id ? id : null;
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        if (!await reader.ReadAsync(ct))
+            return null;
+        return reader.GetBoolean(1) ? reader.GetGuid(0) : Guid.Empty;
     }
 
     private static async Task<IResult> ListAsync(
@@ -61,6 +67,7 @@ public static class UserEndpoints
     {
         var actor = await AuthorizeAsync(context, db, "users.read", ct);
         if (actor is null) return Results.Unauthorized();
+        if (actor == Guid.Empty) return Results.Forbid();
 
         if (page < 1 || pageSize < 1 || pageSize > 100)
             return Results.BadRequest();
