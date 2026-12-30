@@ -49,7 +49,7 @@ var connectionString = new NpgsqlConnectionStringBuilder
     Database = GetDatabaseSetting("DA_DB_NAME", "da"),
     Username = GetDatabaseSetting("DA_DB_USER", "da"),
     Password = GetDatabaseSetting("DA_DB_PASSWORD"),
-    SearchPath = GetDatabaseSetting("DA_DB_SCHEMA", "public"),
+    SearchPath = GetDatabaseSetting("DA_DB_SCHEMA", "da_admin"),
     Timeout = 3,
     CommandTimeout = 3
 }.ConnectionString;
