@@ -32,7 +32,7 @@ public static class IdentityEndpoints
 
         const string sql = """
             SELECT id, login, display_name, password_hash, kind, enabled
-            FROM admin_security.users
+            FROM da_admin.users
             WHERE LOWER(login) = LOWER(@login)
             LIMIT 1;
             """;
@@ -80,7 +80,7 @@ public static class IdentityEndpoints
         var expiresAt = DateTimeOffset.UtcNow.Add(SessionLifetime);
 
         await using var insert = db.CreateCommand("""
-            INSERT INTO admin_security.sessions
+            INSERT INTO da_admin.sessions
                 (user_id, token_hash, expires_at)
             VALUES
                 (@user_id, @token_hash, @expires_at);
@@ -119,7 +119,7 @@ public static class IdentityEndpoints
             AdminSecurity.Security.SessionTokenSecurity.HashToken(token);
 
         await using var command = db.CreateCommand("""
-            UPDATE admin_security.sessions
+            UPDATE da_admin.sessions
             SET revoked_at = NOW()
             WHERE token_hash = @token_hash
               AND revoked_at IS NULL
@@ -171,8 +171,8 @@ public static class IdentityEndpoints
         await using var command = db.CreateCommand("""
             SELECT u.id, u.login, u.display_name,
                    u.password_hash, u.kind, u.enabled
-            FROM admin_security.sessions s
-            JOIN admin_security.users u ON u.id = s.user_id
+            FROM da_admin.sessions s
+            JOIN da_admin.users u ON u.id = s.user_id
             WHERE s.token_hash = @token_hash
               AND s.revoked_at IS NULL
               AND s.expires_at > NOW()
@@ -216,7 +216,7 @@ public static class IdentityEndpoints
     {
         await using var command = db.CreateCommand("""
             SELECT id, login, display_name, enabled, kind
-            FROM admin_security.users
+            FROM da_admin.users
             WHERE id = @id;
             """);
 
@@ -240,7 +240,7 @@ public static class IdentityEndpoints
 
         await using var roles = db.CreateCommand("""
             SELECT role_id
-            FROM admin_security.user_roles
+            FROM da_admin.user_roles
             WHERE user_id = @id
             ORDER BY role_id;
             """);
@@ -272,8 +272,8 @@ public static class IdentityEndpoints
     {
         await using var command = db.CreateCommand("""
             SELECT DISTINCT rp.permission_code
-            FROM admin_security.user_roles ur
-            JOIN admin_security.role_permissions rp
+            FROM da_admin.user_roles ur
+            JOIN da_admin.role_permissions rp
               ON rp.role_id = ur.role_id
             WHERE ur.user_id = @id
             ORDER BY rp.permission_code;
@@ -321,7 +321,7 @@ public static class IdentityEndpoints
         await using var command = db.CreateCommand("""
             SELECT EXISTS (
                 SELECT 1
-                FROM admin_security.login_attempts
+                FROM da_admin.login_attempts
                 WHERE login_key = @login_key
                   AND blocked_until > NOW()
             );
@@ -338,31 +338,31 @@ public static class IdentityEndpoints
         CancellationToken cancellationToken)
     {
         await using var command = db.CreateCommand("""
-            INSERT INTO admin_security.login_attempts
+            INSERT INTO da_admin.login_attempts
                 (login_key, failed_count, window_started_at, blocked_until)
             VALUES
                 (@login_key, 1, NOW(), NULL)
             ON CONFLICT (login_key) DO UPDATE
             SET
                 failed_count = CASE
-                    WHEN admin_security.login_attempts.window_started_at
+                    WHEN da_admin.login_attempts.window_started_at
                          <= NOW() - (@window_minutes * INTERVAL '1 minute')
                     THEN 1
-                    ELSE admin_security.login_attempts.failed_count + 1
+                    ELSE da_admin.login_attempts.failed_count + 1
                 END,
                 window_started_at = CASE
-                    WHEN admin_security.login_attempts.window_started_at
+                    WHEN da_admin.login_attempts.window_started_at
                          <= NOW() - (@window_minutes * INTERVAL '1 minute')
                     THEN NOW()
-                    ELSE admin_security.login_attempts.window_started_at
+                    ELSE da_admin.login_attempts.window_started_at
                 END,
                 blocked_until = CASE
-                    WHEN admin_security.login_attempts.window_started_at
+                    WHEN da_admin.login_attempts.window_started_at
                          <= NOW() - (@window_minutes * INTERVAL '1 minute')
                     THEN NULL
-                    WHEN admin_security.login_attempts.failed_count + 1 >= @failure_limit
+                    WHEN da_admin.login_attempts.failed_count + 1 >= @failure_limit
                     THEN NOW() + (@window_minutes * INTERVAL '1 minute')
-                    ELSE admin_security.login_attempts.blocked_until
+                    ELSE da_admin.login_attempts.blocked_until
                 END
             RETURNING blocked_until > NOW();
             """);
@@ -380,7 +380,7 @@ public static class IdentityEndpoints
         CancellationToken cancellationToken)
     {
         await using var command = db.CreateCommand("""
-            DELETE FROM admin_security.login_attempts
+            DELETE FROM da_admin.login_attempts
             WHERE login_key = @login_key;
             """);
 
