@@ -338,14 +338,14 @@ public static class InternalSecurityEndpoints
         "inquiries.read", "inquiries.write",
         "inquiries.triage", "inquiries.manage_all",
         "workspace.preferences.read", "workspace.preferences.write",
-        "notifications.read"
+        "notifications.read", "notifications.write"
     };
 
     private static readonly HashSet<string> AllowedAccessObjectTypes = new(StringComparer.Ordinal)
     {
         "system", "order", "workflow", "comment", "file",
         "version", "upload", "intake", "user", "role",
-        "audit", "mail", "backup"
+        "audit", "mail", "backup", "document", "partner_task", "inquiry"
     };
     private static readonly HashSet<string> AllowedObjectTypes = new(StringComparer.Ordinal)
     {
