@@ -1,10 +1,10 @@
 
-CREATE TABLE IF NOT EXISTS admin_security.permissions (
+CREATE TABLE IF NOT EXISTS da_admin.permissions (
     code VARCHAR(64) PRIMARY KEY,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
-INSERT INTO admin_security.permissions (code)
+INSERT INTO da_admin.permissions (code)
 VALUES
     ('orders.read'),
     ('orders.write'),
