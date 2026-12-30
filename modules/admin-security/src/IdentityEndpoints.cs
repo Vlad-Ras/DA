@@ -75,6 +75,15 @@ public static class IdentityEndpoints
 
         await ResetLoginAttemptsAsync(db, loginKey, cancellationToken);
 
+        await using (var loginStamp = db.CreateCommand("""
+            UPDATE da_admin.users SET last_login_at = NOW()
+            WHERE id = @id;
+            """))
+        {
+            loginStamp.Parameters.AddWithValue("id", user.Id);
+            await loginStamp.ExecuteNonQueryAsync(cancellationToken);
+        }
+
         var token = AdminSecurity.Security.SessionTokenSecurity.CreateToken();
         var tokenHash =
             AdminSecurity.Security.SessionTokenSecurity.HashToken(token);
@@ -367,7 +376,7 @@ public static class IdentityEndpoints
                     THEN NOW() + (@window_minutes * INTERVAL '1 minute')
                     ELSE da_admin.login_attempts.blocked_until
                 END
-            RETURNING blocked_until > NOW();
+            RETURNING COALESCE(blocked_until > NOW(), FALSE);
             """);
 
         command.Parameters.AddWithValue("login_key", loginKey);
