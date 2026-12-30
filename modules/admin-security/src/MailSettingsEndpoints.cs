@@ -23,7 +23,7 @@ public static class MailSettingsEndpoints
         command.CommandText = """
             SELECT enabled, host, port, username, mailbox, tls_mode,
                    password_encrypted IS NOT NULL, version
-            FROM admin_security.mail_settings
+            FROM da_admin.mail_settings
             WHERE id = 1;
             """;
 
@@ -132,7 +132,7 @@ public static class MailSettingsEndpoints
             read.Transaction = transaction;
             read.CommandText = """
                 SELECT version, password_encrypted
-                FROM admin_security.mail_settings
+                FROM da_admin.mail_settings
                 WHERE id = 1
                 FOR UPDATE;
                 """;
@@ -181,7 +181,7 @@ public static class MailSettingsEndpoints
             command.Transaction = transaction;
 
             command.CommandText = """
-                INSERT INTO admin_security.mail_settings
+                INSERT INTO da_admin.mail_settings
                     (id, enabled, host, port, username,
                      password_encrypted, mailbox, tls_mode,
                      version, updated_at)
@@ -251,10 +251,10 @@ public static class MailSettingsEndpoints
         command.CommandText = """
             SELECT EXISTS (
                 SELECT 1
-                FROM admin_security.sessions s
-                JOIN admin_security.users u ON u.id = s.user_id
-                JOIN admin_security.user_roles ur ON ur.user_id = u.id
-                JOIN admin_security.role_permissions rp ON rp.role_id = ur.role_id
+                FROM da_admin.sessions s
+                JOIN da_admin.users u ON u.id = s.user_id
+                JOIN da_admin.user_roles ur ON ur.user_id = u.id
+                JOIN da_admin.role_permissions rp ON rp.role_id = ur.role_id
                 WHERE s.token_hash = @tokenHash
                   AND s.revoked_at IS NULL
                   AND s.expires_at > NOW()
