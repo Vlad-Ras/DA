@@ -32,10 +32,10 @@ public static class UserEndpoints
 
         await using var cmd = db.CreateCommand("""
             SELECT u.id
-            FROM admin_security.sessions s
-            JOIN admin_security.users u ON u.id = s.user_id
-            JOIN admin_security.user_roles ur ON ur.user_id = u.id
-            JOIN admin_security.role_permissions rp ON rp.role_id = ur.role_id
+            FROM da_admin.sessions s
+            JOIN da_admin.users u ON u.id = s.user_id
+            JOIN da_admin.user_roles ur ON ur.user_id = u.id
+            JOIN da_admin.role_permissions rp ON rp.role_id = ur.role_id
             WHERE s.token_hash = @hash
               AND s.revoked_at IS NULL
               AND s.expires_at > NOW()
@@ -66,7 +66,7 @@ public static class UserEndpoints
             return Results.BadRequest();
 
         await using var countCmd = db.CreateCommand(
-            "SELECT COUNT(*) FROM admin_security.users;");
+            "SELECT COUNT(*) FROM da_admin.users;");
 
         var total = Convert.ToInt32(
             await countCmd.ExecuteScalarAsync(ct));
@@ -77,8 +77,8 @@ public static class UserEndpoints
                        ARRAY_AGG(ur.role_id) FILTER (WHERE ur.role_id IS NOT NULL),
                        ARRAY[]::uuid[]
                    ) AS role_ids
-            FROM admin_security.users u
-            LEFT JOIN admin_security.user_roles ur ON ur.user_id = u.id
+            FROM da_admin.users u
+            LEFT JOIN da_admin.user_roles ur ON ur.user_id = u.id
             GROUP BY u.id
             ORDER BY u.login
             LIMIT @limit OFFSET @offset;
@@ -148,7 +148,7 @@ public static class UserEndpoints
                 AdminSecurity.Security.PasswordSecurity.Hash(input.Password);
 
             await using var insert = db.CreateCommand("""
-                INSERT INTO admin_security.users
+                INSERT INTO da_admin.users
                     (id, login, display_name, password_hash, kind, enabled)
                 VALUES
                     (@id, @login, @display, @password, @kind, @enabled);
@@ -232,7 +232,7 @@ public static class UserEndpoints
         {
             await using var current = db.CreateCommand("""
                 SELECT version, enabled, kind
-                FROM admin_security.users
+                FROM da_admin.users
                 WHERE id = @id
                 FOR UPDATE;
                 """, tx);
@@ -269,7 +269,7 @@ public static class UserEndpoints
                 newKind != oldKind;
 
             await using var update = db.CreateCommand("""
-                UPDATE admin_security.users
+                UPDATE da_admin.users
                 SET login = COALESCE(@login, login),
                     display_name = COALESCE(@display, display_name),
                     password_hash = COALESCE(@password, password_hash),
@@ -298,7 +298,7 @@ public static class UserEndpoints
             if (revokeSessions)
             {
                 await using var revoke = db.CreateCommand("""
-                    UPDATE admin_security.sessions
+                    UPDATE da_admin.sessions
                     SET revoked_at = NOW()
                     WHERE user_id = @id AND revoked_at IS NULL;
                     """, tx);
@@ -334,7 +334,7 @@ public static class UserEndpoints
         if (roleIds.Length == 0) return;
 
         await using var cmd = db.CreateCommand("""
-            SELECT COUNT(*) FROM admin_security.roles
+            SELECT COUNT(*) FROM da_admin.roles
             WHERE id = ANY(@ids);
             """, tx);
 
@@ -353,7 +353,7 @@ public static class UserEndpoints
         CancellationToken ct)
     {
         await using (var delete = db.CreateCommand(
-            "DELETE FROM admin_security.user_roles WHERE user_id = @id;", tx))
+            "DELETE FROM da_admin.user_roles WHERE user_id = @id;", tx))
         {
             delete.Parameters.AddWithValue("id", userId);
             await delete.ExecuteNonQueryAsync(ct);
@@ -362,7 +362,7 @@ public static class UserEndpoints
         foreach (var roleId in roleIds)
         {
             await using var insert = db.CreateCommand("""
-                INSERT INTO admin_security.user_roles(user_id, role_id)
+                INSERT INTO da_admin.user_roles(user_id, role_id)
                 VALUES (@user, @role);
                 """, tx);
 
@@ -383,8 +383,8 @@ public static class UserEndpoints
                        ARRAY_AGG(ur.role_id) FILTER (WHERE ur.role_id IS NOT NULL),
                        ARRAY[]::uuid[]
                    )
-            FROM admin_security.users u
-            LEFT JOIN admin_security.user_roles ur ON ur.user_id = u.id
+            FROM da_admin.users u
+            LEFT JOIN da_admin.user_roles ur ON ur.user_id = u.id
             WHERE u.id = @id
             GROUP BY u.id;
             """);
@@ -411,7 +411,7 @@ public static class UserEndpoints
         CancellationToken ct)
     {
         await using var cmd = db.CreateCommand(
-            "SELECT version FROM admin_security.users WHERE id = @id;");
+            "SELECT version FROM da_admin.users WHERE id = @id;");
 
         cmd.Parameters.AddWithValue("id", id);
         return Convert.ToInt64(await cmd.ExecuteScalarAsync(ct));
