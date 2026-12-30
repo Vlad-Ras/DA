@@ -75,6 +75,7 @@ app.Use(async (context, next) =>
 });
 
 app.MapIdentityEndpoints();
+app.MapAccountLifecycleEndpoints();
 app.MapInternalSecurityEndpoints();
 app.MapUserEndpoints();
 app.MapRoleEndpoints();
