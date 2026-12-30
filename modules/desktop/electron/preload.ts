@@ -30,6 +30,7 @@ contextBridge.exposeInMainWorld('daDesktop', {
     fileId: string;
     versionNumber: number;
     fileName: string;
+    expectedSize?: number;
     expectedSha256?: string;
   }) => ipcRenderer.invoke('da:download-file', req),
   clearDownloads: () => ipcRenderer.invoke('da:clear-downloads'),

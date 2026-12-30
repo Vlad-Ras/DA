@@ -598,18 +598,15 @@ export default function App() {
     setBusy(true);
     try {
       let created = await api.createOrder(payload, createOrderKeyRef.current);
+      let workflowUnpublished = false;
       if (form.workflowId && created.etag && hasPerm('orders.stages.manage')) {
         try {
           const versionsRes = await api.listWorkflowVersions(form.workflowId);
-          let latestVersion = versionsRes.data[0];
-          if (!latestVersion && hasPerm('workflows.write')) {
-            const wfMeta = await api.getWorkflow(form.workflowId);
-            if (wfMeta.etag) {
-              latestVersion = (await api.publishWorkflow(form.workflowId, wfMeta.etag)).data;
-            }
-          }
+          const latestVersion = [...versionsRes.data].sort((a, b) => b.version - a.version)[0];
           if (latestVersion) {
             created = await api.applyWorkflowVersion(created.data.id, form.workflowId, latestVersion.id, created.etag);
+          } else {
+            workflowUnpublished = true;
           }
         } catch {}
       }
@@ -618,7 +615,14 @@ export default function App() {
       setCreateOpen(false);
       setFormErrors({});
       setForm((old) => ({ ...old, number: '', title: '', source: '', description: '', deadline: '' }));
-      showMessage(`Заказ ${created.data.number} создан.`, 'success');
+      if (workflowUnpublished) {
+        showMessage(
+          `Заказ ${created.data.number} создан, но выбранный шаблон не имеет опубликованной версии. Опубликуйте его в «Настройка этапов».`,
+          'info'
+        );
+      } else {
+        showMessage(`Заказ ${created.data.number} создан.`, 'success');
+      }
       setQuery('');
       setArchiveFilter('active');
       setOrdersPage(1);
@@ -667,6 +671,7 @@ export default function App() {
       updateTransfer(item.id, { state: 'uploading', error: undefined });
       let uploadId = item.uploadId;
       let offset = item.uploaded;
+      let totalSize = item.size;
       try {
         let maxChunkSize = 1048576;
 
@@ -709,23 +714,25 @@ export default function App() {
           );
           uploadId = created.id;
           offset = created.offset;
+          totalSize = size;
           maxChunkSize = created.maxChunkSize;
           updateTransfer(item.id, { uploadId, size, uploaded: offset });
         } else {
           const current = await api.getUpload(uploadId, controller.signal);
           offset = current.offset;
+          totalSize = current.size;
           maxChunkSize = current.maxChunkSize;
-          updateTransfer(item.id, { uploaded: offset });
+          updateTransfer(item.id, { size: totalSize, uploaded: offset });
         }
 
         let consecutiveConflicts = 0;
-        while (offset < item.size) {
+        while (offset < totalSize) {
           if (cancelledTransfersRef.current.has(item.id)) return;
           if (pausedTransfersRef.current.has(item.id)) {
             updateTransfer(item.id, { state: 'paused', uploaded: offset });
             return;
           }
-          const chunkLen = Math.min(maxChunkSize, item.size - offset);
+          const chunkLen = Math.min(maxChunkSize, totalSize - offset);
           let chunk: Uint8Array | Blob;
           if (item.localPath && window.daDesktop) {
             chunk = await window.daDesktop.readChunk(item.localPath, offset, chunkLen);
@@ -759,7 +766,7 @@ export default function App() {
           return;
         }
         await api.completeUpload(uploadId, item.completeKey, controller.signal);
-        updateTransfer(item.id, { state: 'done', uploaded: item.size });
+        updateTransfer(item.id, { state: 'done', uploaded: totalSize });
         showMessage(`Файл «${item.name}» загружен и проверен по SHA-256.`, 'success');
         void loadFiles();
         void loadIncoming();
@@ -975,7 +982,7 @@ export default function App() {
     [api, pumpQueue]
   );
 
-  const handleDownloadAndOpen = useCallback(
+      const handleDownloadAndOpen = useCallback(
     async (file: ApiFile, version: FileVersion, openInEditor: boolean) => {
       setBusy(true);
       try {
@@ -986,6 +993,7 @@ export default function App() {
             fileId: file.id,
             versionNumber: version.number,
             fileName: version.name,
+            expectedSize: version.size,
             expectedSha256: version.sha256
           });
           const stat = await window.daDesktop.statFile(downloaded.path);
@@ -1011,6 +1019,16 @@ export default function App() {
           }
         } else {
           const blob = await api.downloadFileVersionBlob(file.id, version.id);
+          if (blob.size !== version.size) {
+            throw new Error(`Размер скачанного файла не совпадает с ожидаемым (${blob.size} вместо ${version.size} байт). Файл повреждён.`);
+          }
+          if (!version.sha256) {
+            throw new Error('Отсутствует контрольная сумма SHA-256 версии файла.');
+          }
+          const actualSha256 = await sha256Blob(blob);
+          if (actualSha256 !== version.sha256.toLowerCase()) {
+            throw new Error('Контрольная сумма SHA-256 скачанного файла не совпадает. Файл повреждён.');
+          }
           const url = URL.createObjectURL(blob);
           const a = document.createElement('a');
           a.href = url;
@@ -1100,7 +1118,10 @@ export default function App() {
     try {
       const fresh = await api.getIncoming(item.id);
       if (!fresh.etag) throw new Error('Отсутствует ETag входящего материала.');
-      await api.assignIncoming(item.id, targetOrderId, fresh.etag);
+      const assigned = await api.assignIncoming(item.id, targetOrderId, fresh.etag);
+      if (assigned.data.orderId !== targetOrderId) {
+        throw new Error('Сервер не подтвердил привязку входящего материала к выбранному заказу.');
+      }
       showMessage('Входящий материал привязан к заказу.', 'success');
       await loadIncoming();
       await loadFiles();
@@ -2174,6 +2195,7 @@ export default function App() {
         etag={selectedEtag}
         workflows={workflows}
         permissions={permissions}
+        currentUserId={session?.user.id ?? null}
         openedFiles={openedFiles}
         onClose={() => setDetailOpen(false)}
         onOrderUpdated={(updated, nextEtag, text) => {

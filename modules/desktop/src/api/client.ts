@@ -102,6 +102,7 @@ export function validateServerUrl(raw: string): string {
 export class ApiClient {
   private base: string;
   private token: string | null;
+  private retryKeys = new Map<string, string>();
 
   constructor(base: string, token: string | null = null) {
     this.base = base.replace(/\/+$/, '');
@@ -118,10 +119,69 @@ export class ApiClient {
 
   setBase(base: string) {
     this.base = base ? validateServerUrl(base) : '';
+    this.retryKeys.clear();
   }
 
   setToken(token: string | null) {
     this.token = token;
+    if (!token) this.retryKeys.clear();
+  }
+
+  private shouldPreserveIdempotencyKey(error: unknown): boolean {
+    if (!(error instanceof ApiError)) return true;
+    return (
+      error.status === 0 ||
+      error.status >= 500 ||
+      error.status === 429 ||
+      (error.status === 409 && error.code === 'REQUEST_IN_PROGRESS')
+    );
+  }
+
+  private async runIdempotent<T>(
+    path: string,
+    init: RequestInit,
+    executor: (finalInit: RequestInit) => Promise<T>,
+    explicitKey?: string
+  ): Promise<T> {
+    const headers = new Headers(init.headers);
+    if (explicitKey) {
+      headers.set('Idempotency-Key', explicitKey);
+      return await executor({ ...init, headers });
+    }
+    const fingerprint = JSON.stringify([
+      (init.method || 'POST').toUpperCase(),
+      path,
+      typeof init.body === 'string' ? init.body : null,
+      headers.get('If-Match') ?? null
+    ]);
+    let key = this.retryKeys.get(fingerprint);
+    if (!key) {
+      key = crypto.randomUUID();
+      this.retryKeys.set(fingerprint, key);
+    }
+    headers.set('Idempotency-Key', key);
+    try {
+      const result = await executor({ ...init, headers });
+      this.retryKeys.delete(fingerprint);
+      return result;
+    } catch (error) {
+      if (!this.shouldPreserveIdempotencyKey(error)) {
+        this.retryKeys.delete(fingerprint);
+      }
+      throw error;
+    }
+  }
+
+  private idempotentRequest<T>(path: string, init: RequestInit, explicitKey?: string, timeoutMs = 30000): Promise<T> {
+    return this.runIdempotent(path, init, (finalInit) => this.request<T>(path, finalInit, true, timeoutMs), explicitKey);
+  }
+
+  private idempotentRequestWithMeta<T>(
+    path: string,
+    init: RequestInit,
+    explicitKey?: string
+  ): Promise<ResourceWithMeta<T>> {
+    return this.runIdempotent(path, init, (finalInit) => this.requestWithMeta<T>(path, finalInit), explicitKey);
   }
 
   getDownloadUrl(fileId: string, versionId: string): string {
@@ -368,41 +428,44 @@ export class ApiClient {
     return this.requestWithMeta<Order>(`/api/v1/orders/${encodeURIComponent(id)}`);
   }
 
-  createOrder(input: OrderInput, idempotencyKey: string = crypto.randomUUID()) {
-    return this.requestWithMeta<Order>('/api/v1/orders', {
-      method: 'POST',
-      headers: { 'Idempotency-Key': idempotencyKey },
-      body: JSON.stringify(input)
-    });
+  createOrder(input: OrderInput, idempotencyKey?: string) {
+    return this.idempotentRequestWithMeta<Order>(
+      '/api/v1/orders',
+      {
+        method: 'POST',
+        body: JSON.stringify(input)
+      },
+      idempotencyKey
+    );
   }
 
   updateOrder(id: string, patch: OrderPatch, etag: string) {
-    return this.requestWithMeta<Order>(`/api/v1/orders/${encodeURIComponent(id)}`, {
+    return this.idempotentRequestWithMeta<Order>(`/api/v1/orders/${encodeURIComponent(id)}`, {
       method: 'PATCH',
-      headers: { 'If-Match': etag, 'Idempotency-Key': crypto.randomUUID() },
+      headers: { 'If-Match': etag },
       body: JSON.stringify(patch)
     });
   }
 
   archiveOrder(id: string, etag: string) {
-    return this.requestWithMeta<Order>(`/api/v1/orders/${encodeURIComponent(id)}/archive`, {
+    return this.idempotentRequestWithMeta<Order>(`/api/v1/orders/${encodeURIComponent(id)}/archive`, {
       method: 'POST',
-      headers: { 'Idempotency-Key': crypto.randomUUID(), 'If-Match': etag }
+      headers: { 'If-Match': etag }
     });
   }
 
   transitionOrder(id: string, input: { action: OrderTransitionAction; reason?: string; stageId?: string }, etag: string) {
-    return this.requestWithMeta<Order>(`/api/v1/orders/${encodeURIComponent(id)}/transitions`, {
+    return this.idempotentRequestWithMeta<Order>(`/api/v1/orders/${encodeURIComponent(id)}/transitions`, {
       method: 'POST',
-      headers: { 'Idempotency-Key': crypto.randomUUID(), 'If-Match': etag },
+      headers: { 'If-Match': etag },
       body: JSON.stringify(input)
     });
   }
 
   applyWorkflowVersion(orderId: string, workflowId: string, versionId: string, etag: string) {
-    return this.requestWithMeta<Order>(`/api/v1/orders/${encodeURIComponent(orderId)}/workflow`, {
+    return this.idempotentRequestWithMeta<Order>(`/api/v1/orders/${encodeURIComponent(orderId)}/workflow`, {
       method: 'PUT',
-      headers: { 'Idempotency-Key': crypto.randomUUID(), 'If-Match': etag },
+      headers: { 'If-Match': etag },
       body: JSON.stringify({ workflowId, versionId })
     });
   }
@@ -412,9 +475,9 @@ export class ApiClient {
   }
 
   replaceOrderStages(id: string, stages: StageInput[], etag: string) {
-    return this.requestWithMeta<OrderStage[]>(`/api/v1/orders/${encodeURIComponent(id)}/stages`, {
+    return this.idempotentRequestWithMeta<OrderStage[]>(`/api/v1/orders/${encodeURIComponent(id)}/stages`, {
       method: 'PUT',
-      headers: { 'If-Match': etag, 'Idempotency-Key': crypto.randomUUID() },
+      headers: { 'If-Match': etag },
       body: JSON.stringify(stages)
     });
   }
@@ -425,12 +488,40 @@ export class ApiClient {
     input: { action: StageTransitionAction; reason?: string },
     etag: string
   ) {
-    return this.requestWithMeta<OrderStage>(
+    return this.idempotentRequestWithMeta<OrderStage>(
       `/api/v1/orders/${encodeURIComponent(orderId)}/stages/${encodeURIComponent(stageId)}/transitions`,
       {
         method: 'POST',
-        headers: { 'Idempotency-Key': crypto.randomUUID(), 'If-Match': etag },
+        headers: { 'If-Match': etag },
         body: JSON.stringify(input)
+      }
+    );
+  }
+
+  assignStage(orderId: string, stageId: string, userId: string, etag: string) {
+    return this.idempotentRequestWithMeta<OrderStage>(
+      `/api/v1/orders/${encodeURIComponent(orderId)}/stages/${encodeURIComponent(stageId)}/assignment`,
+      {
+        method: 'PUT',
+        headers: { 'If-Match': etag },
+        body: JSON.stringify({ userId })
+      }
+    );
+  }
+
+  stageAssignmentAction(
+    orderId: string,
+    stageId: string,
+    action: 'accept' | 'refuse',
+    etag: string,
+    reason?: string
+  ) {
+    return this.idempotentRequestWithMeta<OrderStage>(
+      `/api/v1/orders/${encodeURIComponent(orderId)}/stages/${encodeURIComponent(stageId)}/assignment/actions`,
+      {
+        method: 'POST',
+        headers: { 'If-Match': etag },
+        body: JSON.stringify(reason ? { action, reason } : { action })
       }
     );
   }
@@ -443,12 +534,15 @@ export class ApiClient {
     return this.request<Page<DocumentLink>>(`/api/v1/orders/${encodeURIComponent(orderId)}/documents?page=1&pageSize=100`);
   }
 
-  createOrderDocument(orderId: string, input: DocumentLinkInput, idempotencyKey: string = crypto.randomUUID()) {
-    return this.requestWithMeta<DocumentLink>(`/api/v1/orders/${encodeURIComponent(orderId)}/documents`, {
-      method: 'POST',
-      headers: { 'Idempotency-Key': idempotencyKey },
-      body: JSON.stringify(input)
-    });
+  createOrderDocument(orderId: string, input: DocumentLinkInput, idempotencyKey?: string) {
+    return this.idempotentRequestWithMeta<DocumentLink>(
+      `/api/v1/orders/${encodeURIComponent(orderId)}/documents`,
+      {
+        method: 'POST',
+        body: JSON.stringify(input)
+      },
+      idempotencyKey
+    );
   }
 
   reconcileOrderDocument(orderId: string, linkId: string) {
@@ -469,22 +563,22 @@ export class ApiClient {
     linkId: string,
     input: { versionId: string; decision: 'approved' | 'rejected'; reason?: string | null },
     etag: string,
-    idempotencyKey: string = crypto.randomUUID()
+    idempotencyKey?: string
   ) {
-    return this.requestWithMeta<DocumentLink>(
+    return this.idempotentRequestWithMeta<DocumentLink>(
       `/api/v1/orders/${encodeURIComponent(orderId)}/documents/${encodeURIComponent(linkId)}/approvals`,
       {
         method: 'POST',
-        headers: { 'Idempotency-Key': idempotencyKey, 'If-Match': etag },
+        headers: { 'If-Match': etag },
         body: JSON.stringify(input)
-      }
+      },
+      idempotencyKey
     );
   }
 
   createComment(id: string, text: string, visibility: Visibility) {
-    return this.request<CommentItem>(`/api/v1/orders/${encodeURIComponent(id)}/comments`, {
+    return this.idempotentRequest<CommentItem>(`/api/v1/orders/${encodeURIComponent(id)}/comments`, {
       method: 'POST',
-      headers: { 'Idempotency-Key': crypto.randomUUID() },
       body: JSON.stringify({ text, visibility })
     });
   }
@@ -498,9 +592,9 @@ export class ApiClient {
   }
 
   replaceOrderParticipants(id: string, participants: Participant[], etag: string) {
-    return this.requestWithMeta<Participant[]>(`/api/v1/orders/${encodeURIComponent(id)}/participants`, {
+    return this.idempotentRequestWithMeta<Participant[]>(`/api/v1/orders/${encodeURIComponent(id)}/participants`, {
       method: 'PUT',
-      headers: { 'If-Match': etag, 'Idempotency-Key': crypto.randomUUID() },
+      headers: { 'If-Match': etag },
       body: JSON.stringify(participants)
     });
   }
@@ -514,25 +608,24 @@ export class ApiClient {
   }
 
   createWorkflow(name: string, stages: StageInput[]) {
-    return this.requestWithMeta<Workflow>('/api/v1/workflows', {
+    return this.idempotentRequestWithMeta<Workflow>('/api/v1/workflows', {
       method: 'POST',
-      headers: { 'Idempotency-Key': crypto.randomUUID() },
       body: JSON.stringify({ name, stages })
     });
   }
 
   updateWorkflow(id: string, patch: { name?: string; stages?: StageInput[] }, etag: string) {
-    return this.requestWithMeta<Workflow>(`/api/v1/workflows/${encodeURIComponent(id)}`, {
+    return this.idempotentRequestWithMeta<Workflow>(`/api/v1/workflows/${encodeURIComponent(id)}`, {
       method: 'PATCH',
-      headers: { 'If-Match': etag, 'Idempotency-Key': crypto.randomUUID() },
+      headers: { 'If-Match': etag },
       body: JSON.stringify(patch)
     });
   }
 
   publishWorkflow(id: string, etag: string) {
-    return this.requestWithMeta<WorkflowVersion>(`/api/v1/workflows/${encodeURIComponent(id)}/publish`, {
+    return this.idempotentRequestWithMeta<WorkflowVersion>(`/api/v1/workflows/${encodeURIComponent(id)}/publish`, {
       method: 'POST',
-      headers: { 'If-Match': etag, 'Idempotency-Key': crypto.randomUUID() }
+      headers: { 'If-Match': etag }
     });
   }
 
@@ -541,9 +634,9 @@ export class ApiClient {
   }
 
   archiveWorkflow(id: string, etag: string) {
-    return this.requestWithMeta<Workflow>(`/api/v1/workflows/${encodeURIComponent(id)}/archive`, {
+    return this.idempotentRequestWithMeta<Workflow>(`/api/v1/workflows/${encodeURIComponent(id)}/archive`, {
       method: 'POST',
-      headers: { 'Idempotency-Key': crypto.randomUUID(), 'If-Match': etag }
+      headers: { 'If-Match': etag }
     });
   }
 
@@ -558,15 +651,18 @@ export class ApiClient {
       visibility: Visibility;
       source: MaterialSource;
     },
-    idempotencyKey: string = crypto.randomUUID(),
+    idempotencyKey?: string,
     signal?: AbortSignal
   ) {
-    return this.request<UploadSession>('/api/v1/uploads', {
-      method: 'POST',
-      headers: { 'Idempotency-Key': idempotencyKey },
-      body: JSON.stringify(input),
-      signal
-    });
+    return this.idempotentRequest<UploadSession>(
+      '/api/v1/uploads',
+      {
+        method: 'POST',
+        body: JSON.stringify(input),
+        signal
+      },
+      idempotencyKey
+    );
   }
 
   getUpload(id: string, signal?: AbortSignal) {
@@ -591,12 +687,15 @@ export class ApiClient {
     );
   }
 
-  completeUpload(id: string, idempotencyKey: string = crypto.randomUUID(), signal?: AbortSignal) {
-    return this.request<UploadSession>(`/api/v1/uploads/${encodeURIComponent(id)}/complete`, {
-      method: 'POST',
-      headers: { 'Idempotency-Key': idempotencyKey },
-      signal
-    });
+  completeUpload(id: string, idempotencyKey?: string, signal?: AbortSignal) {
+    return this.idempotentRequest<UploadSession>(
+      `/api/v1/uploads/${encodeURIComponent(id)}/complete`,
+      {
+        method: 'POST',
+        signal
+      },
+      idempotencyKey
+    );
   }
 
   cancelUpload(id: string) {
@@ -625,9 +724,9 @@ export class ApiClient {
   }
 
   restoreFile(id: string, etag: string) {
-    return this.requestWithMeta<ApiFile>(`/api/v1/files/${encodeURIComponent(id)}/restore`, {
+    return this.idempotentRequestWithMeta<ApiFile>(`/api/v1/files/${encodeURIComponent(id)}/restore`, {
       method: 'POST',
-      headers: { 'Idempotency-Key': crypto.randomUUID(), 'If-Match': etag }
+      headers: { 'If-Match': etag }
     });
   }
 
@@ -636,11 +735,11 @@ export class ApiClient {
   }
 
   restoreFileVersion(fileId: string, versionId: string, etag: string) {
-    return this.requestWithMeta<FileVersion>(
+    return this.idempotentRequestWithMeta<FileVersion>(
       `/api/v1/files/${encodeURIComponent(fileId)}/versions/${encodeURIComponent(versionId)}/restore`,
       {
         method: 'POST',
-        headers: { 'Idempotency-Key': crypto.randomUUID(), 'If-Match': etag }
+        headers: { 'If-Match': etag }
       }
     );
   }

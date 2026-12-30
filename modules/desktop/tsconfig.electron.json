@@ -15,5 +15,8 @@
   },
   "include": [
     "electron/**/*.ts"
+  ],
+  "exclude": [
+    "electron/**/*.test.ts"
   ]
 }
